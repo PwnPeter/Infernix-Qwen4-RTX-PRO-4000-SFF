@@ -1,0 +1,388 @@
+{
+  "device": "NVIDIA RTX PRO 4000 Blackwell SFF Edition",
+  "date_utc": "2026-12-08",
+  "power_limit_w": 60,
+  "benchmark_context": {
+    "max_context": 131072,
+    "kv_capacity_shared": 131072,
+    "max_concurrency_configured": 2,
+    "active_requests_in_throughput_samples": 1,
+    "kv_format": "nvfp4",
+    "speculation": "dflash2-auto",
+    "prefix_reuse": false,
+    "host_weight_page_cache_bytes": 0,
+    "swap_bytes": 0
+  },
+  "candidate": "89497340 + FastQ a13ef5e6",
+  "reference": "3edf6b38 + FastQ deb9d512",
+  "decode_requests_per_arm_per_pair": 4,
+  "order": [
+    "AB",
+    "BA",
+    "AB"
+  ],
+  "aggregate": {
+    "prose": {
+      "ancien_median": 129.65340799821303,
+      "nouveau_median": 131.74549985752896,
+      "paired_delta_median_pct": 0.005979691348989569,
+      "paired_delta_range_pct": [
+        -1.1501382753589473,
+        72.81650412740804
+      ]
+    },
+    "code": {
+      "ancien_median": 230.33927734120883,
+      "nouveau_median": 232.33864310740546,
+      "paired_delta_median_pct": -0.1160168885449342,
+      "paired_delta_range_pct": [
+        -1.4433434286263425,
+        64.77466339448439
+      ]
+    },
+    "prefill_tps": {
+      "ancien_median": 3315.241444397175,
+      "nouveau_median": 3349.5429157564695,
+      "paired_delta_median_pct": -0.22440587950544044,
+      "paired_delta_range_pct": [
+        -2.013035041227118,
+        127.01167682699533
+      ]
+    }
+  },
+  "runs": [
+    {
+      "order": "AB",
+      "run": 1,
+      "reference": {
+        "prose": 133.27838558289835,
+        "code": 235.74119820019294,
+        "prefill_tps": 3470.3653013601765,
+        "startup_c": 47.52,
+        "peak_c": 56.23,
+        "active_gpu": {
+          "samples": 45,
+          "power_median_w": 60.0,
+          "utilization_median_pct": 100.0,
+          "sm_median_mhz": 1350.0
+        },
+        "prompts": {
+          "prose-clock": {
+            "tokens_in": 58,
+            "tokens_out": 384,
+            "decode_tps": 136.80829776888814,
+            "client_tps": 136.63277833795715,
+            "drafts_accepted": 181,
+            "drafts_offered": 374,
+            "temperature_median_c": 53.61
+          },
+          "code-timetable": {
+            "tokens_in": 55,
+            "tokens_out": 384,
+            "decode_tps": 225.89554073880424,
+            "client_tps": 225.62852833126323,
+            "drafts_accepted": 285,
+            "drafts_offered": 388,
+            "temperature_median_c": 54.34
+          },
+          "prose-camping": {
+            "tokens_in": 68,
+            "tokens_out": 384,
+            "decode_tps": 129.7484733969086,
+            "client_tps": 129.58522801868196,
+            "drafts_accepted": 165,
+            "drafts_offered": 384,
+            "temperature_median_c": 55.24
+          },
+          "code-geometry": {
+            "tokens_in": 73,
+            "tokens_out": 384,
+            "decode_tps": 245.58685566158164,
+            "client_tps": 245.23242333769127,
+            "drafts_accepted": 294,
+            "drafts_offered": 392,
+            "temperature_median_c": 55.95
+          }
+        }
+      },
+      "candidate": {
+        "prose": 131.74549985752896,
+        "code": 232.33864310740546,
+        "prefill_tps": 3400.505631785209,
+        "startup_c": 53.53,
+        "peak_c": 59.7,
+        "active_gpu": {
+          "samples": 47,
+          "power_median_w": 60.0,
+          "utilization_median_pct": 100.0,
+          "sm_median_mhz": 1320.0
+        },
+        "prompts": {
+          "prose-clock": {
+            "tokens_in": 58,
+            "tokens_out": 384,
+            "decode_tps": 134.98348826815064,
+            "client_tps": 134.82687523928405,
+            "drafts_accepted": 181,
+            "drafts_offered": 374,
+            "temperature_median_c": 57.335
+          },
+          "code-timetable": {
+            "tokens_in": 55,
+            "tokens_out": 384,
+            "decode_tps": 221.94201138647236,
+            "client_tps": 221.66691540722732,
+            "drafts_accepted": 285,
+            "drafts_offered": 388,
+            "temperature_median_c": 58.06
+          },
+          "prose-camping": {
+            "tokens_in": 68,
+            "tokens_out": 384,
+            "decode_tps": 128.50751144690724,
+            "client_tps": 128.3692987182899,
+            "drafts_accepted": 165,
+            "drafts_offered": 384,
+            "temperature_median_c": 58.74
+          },
+          "code-geometry": {
+            "tokens_in": 73,
+            "tokens_out": 384,
+            "decode_tps": 242.73527482833856,
+            "client_tps": 242.52139112802345,
+            "drafts_accepted": 294,
+            "drafts_offered": 392,
+            "temperature_median_c": 59.52
+          }
+        }
+      },
+      "all_four_output_and_draft_counts_match": true
+    },
+    {
+      "order": "BA",
+      "run": 2,
+      "reference": {
+        "prose": 76.77979670190692,
+        "code": 142.023969082138,
+        "prefill_tps": 1475.4936673628213,
+        "startup_c": 59.08,
+        "peak_c": 66.84,
+        "active_gpu": {
+          "samples": 99,
+          "power_median_w": 50.04,
+          "utilization_median_pct": 86.0,
+          "sm_median_mhz": 1777.0
+        },
+        "prompts": {
+          "code-geometry": {
+            "tokens_in": 73,
+            "tokens_out": 384,
+            "decode_tps": 152.30500007592383,
+            "client_tps": 152.1896844565407,
+            "drafts_accepted": 303,
+            "drafts_offered": 403,
+            "temperature_median_c": 63.225
+          },
+          "prose-camping": {
+            "tokens_in": 68,
+            "tokens_out": 384,
+            "decode_tps": 74.31318857613411,
+            "client_tps": 74.24282866252848,
+            "drafts_accepted": 165,
+            "drafts_offered": 374,
+            "temperature_median_c": 63.5
+          },
+          "code-timetable": {
+            "tokens_in": 55,
+            "tokens_out": 384,
+            "decode_tps": 131.74293808835216,
+            "client_tps": 131.62372779222537,
+            "drafts_accepted": 278,
+            "drafts_offered": 398,
+            "temperature_median_c": 64.48
+          },
+          "prose-clock": {
+            "tokens_in": 58,
+            "tokens_out": 384,
+            "decode_tps": 79.24640482767971,
+            "client_tps": 79.15379232506689,
+            "drafts_accepted": 190,
+            "drafts_offered": 372,
+            "temperature_median_c": 65.1
+          }
+        }
+      },
+      "candidate": {
+        "prose": 132.68816053636647,
+        "code": 234.01951699457948,
+        "prefill_tps": 3349.5429157564695,
+        "startup_c": 57.0,
+        "peak_c": 64.39,
+        "active_gpu": {
+          "samples": 56,
+          "power_median_w": 60.01,
+          "utilization_median_pct": 100.0,
+          "sm_median_mhz": 1320.0
+        },
+        "prompts": {
+          "code-geometry": {
+            "tokens_in": 73,
+            "tokens_out": 384,
+            "decode_tps": 255.7524116220397,
+            "client_tps": 255.4739197885513,
+            "drafts_accepted": 303,
+            "drafts_offered": 403,
+            "temperature_median_c": 60.36
+          },
+          "prose-camping": {
+            "tokens_in": 68,
+            "tokens_out": 384,
+            "decode_tps": 126.64825863657396,
+            "client_tps": 126.50770525106277,
+            "drafts_accepted": 165,
+            "drafts_offered": 374,
+            "temperature_median_c": 60.94
+          },
+          "code-timetable": {
+            "tokens_in": 55,
+            "tokens_out": 384,
+            "decode_tps": 212.28662236711926,
+            "client_tps": 212.06675505984248,
+            "drafts_accepted": 278,
+            "drafts_offered": 398,
+            "temperature_median_c": 61.62
+          },
+          "prose-clock": {
+            "tokens_in": 58,
+            "tokens_out": 384,
+            "decode_tps": 138.72806243615895,
+            "client_tps": 138.57399992675943,
+            "drafts_accepted": 190,
+            "drafts_offered": 372,
+            "temperature_median_c": 62.155
+          }
+        }
+      },
+      "all_four_output_and_draft_counts_match": true
+    },
+    {
+      "order": "AB",
+      "run": 3,
+      "reference": {
+        "prose": 129.65340799821303,
+        "code": 230.33927734120883,
+        "prefill_tps": 3315.241444397175,
+        "startup_c": 59.7,
+        "peak_c": 66.55,
+        "active_gpu": {
+          "samples": 47,
+          "power_median_w": 59.99,
+          "utilization_median_pct": 100.0,
+          "sm_median_mhz": 1282.0
+        },
+        "prompts": {
+          "prose-clock": {
+            "tokens_in": 58,
+            "tokens_out": 384,
+            "decode_tps": 132.2510863448672,
+            "client_tps": 132.09152192064644,
+            "drafts_accepted": 181,
+            "drafts_offered": 374,
+            "temperature_median_c": 64.355
+          },
+          "code-timetable": {
+            "tokens_in": 55,
+            "tokens_out": 384,
+            "decode_tps": 220.56467580411984,
+            "client_tps": 220.3064318664559,
+            "drafts_accepted": 285,
+            "drafts_offered": 388,
+            "temperature_median_c": 64.85
+          },
+          "prose-camping": {
+            "tokens_in": 68,
+            "tokens_out": 384,
+            "decode_tps": 127.05572965155888,
+            "client_tps": 126.89769884541428,
+            "drafts_accepted": 165,
+            "drafts_offered": 384,
+            "temperature_median_c": 65.59
+          },
+          "code-geometry": {
+            "tokens_in": 73,
+            "tokens_out": 384,
+            "decode_tps": 240.1138788782978,
+            "client_tps": 239.88729145347122,
+            "drafts_accepted": 294,
+            "drafts_offered": 392,
+            "temperature_median_c": 66.34
+          }
+        }
+      },
+      "candidate": {
+        "prose": 129.66116087183477,
+        "code": 230.07204487854068,
+        "prefill_tps": 3307.8018476761467,
+        "startup_c": 59.73,
+        "peak_c": 66.8,
+        "active_gpu": {
+          "samples": 48,
+          "power_median_w": 60.015,
+          "utilization_median_pct": 100.0,
+          "sm_median_mhz": 1263.5
+        },
+        "prompts": {
+          "prose-clock": {
+            "tokens_in": 58,
+            "tokens_out": 384,
+            "decode_tps": 132.40274617455398,
+            "client_tps": 132.26846348994798,
+            "drafts_accepted": 181,
+            "drafts_offered": 374,
+            "temperature_median_c": 64.695
+          },
+          "code-timetable": {
+            "tokens_in": 55,
+            "tokens_out": 384,
+            "decode_tps": 219.83206073787414,
+            "client_tps": 219.59393912351172,
+            "drafts_accepted": 285,
+            "drafts_offered": 388,
+            "temperature_median_c": 65.13
+          },
+          "prose-camping": {
+            "tokens_in": 68,
+            "tokens_out": 384,
+            "decode_tps": 126.91957556911557,
+            "client_tps": 126.772206011939,
+            "drafts_accepted": 165,
+            "drafts_offered": 384,
+            "temperature_median_c": 65.93
+          },
+          "code-geometry": {
+            "tokens_in": 73,
+            "tokens_out": 384,
+            "decode_tps": 240.31202901920722,
+            "client_tps": 240.07177095137007,
+            "drafts_accepted": 294,
+            "drafts_offered": 392,
+            "temperature_median_c": 66.65
+          }
+        }
+      },
+      "all_four_output_and_draft_counts_match": true
+    }
+  ],
+  "production_smoke": {
+    "max_context": 163840,
+    "kv_capacity_shared": 163840,
+    "max_concurrency_configured": 2,
+    "nvfp4": true,
+    "dflash2": true,
+    "resident_vram_mib": 23348.0,
+    "text_passed": true,
+    "two_shape_vision_passed": true,
+    "prefix_cached_tokens": 4056,
+    "prefix_repeated_prompt_tokens": 4075
+  }
+}

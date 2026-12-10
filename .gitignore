@@ -1,0 +1,8 @@
+/weights/
+/build/
+/results/
+__pycache__/
+*.infernix
+*.ngram
+*.safetensors
+*.gguf

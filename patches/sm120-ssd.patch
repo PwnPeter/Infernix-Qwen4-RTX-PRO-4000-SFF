@@ -1,0 +1,767 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 3d3e514..cef2759 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -11,22 +11,12 @@ if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+   set(CMAKE_CUDA_ARCHITECTURES 121a CACHE STRING "CUDA architectures to build")
+ endif()
+ 
+-# Normalize porting-guide syntax to the architecture-accelerated 'a' variant
+-if(CMAKE_CUDA_ARCHITECTURES MATCHES "^(121|121-real)$")
+-  message(STATUS "Normalizing CMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES} to 121a (GB10 / DGX Spark)")
+-  set(CMAKE_CUDA_ARCHITECTURES 121a CACHE STRING "CUDA architectures to build" FORCE)
++# Both Blackwell targets require the architecture-specific instruction set.
++if(CMAKE_CUDA_ARCHITECTURES MATCHES "^(120|121)(-real)?$")
++  set(CMAKE_CUDA_ARCHITECTURES "${CMAKE_MATCH_1}a" CACHE STRING "CUDA architectures to build" FORCE)
+ endif()
+-
+-if(CMAKE_CUDA_ARCHITECTURES MATCHES "^(120|120-real)$")
+-  message(STATUS "Normalizing CMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES} to 120a (RTX 5090)")
+-  set(CMAKE_CUDA_ARCHITECTURES 120a CACHE STRING "CUDA architectures to build" FORCE)
+-endif()
+-
+-# Validate that the requested architecture is DGX Spark (121a) or RTX 5090 (120a)
+-if(NOT CMAKE_CUDA_ARCHITECTURES MATCHES "^12[01]a$")
+-  message(FATAL_ERROR
+-    "Infernix supports CMAKE_CUDA_ARCHITECTURES=121a (GB10 / DGX Spark) or 120a (RTX 5090); got "
+-    "'${CMAKE_CUDA_ARCHITECTURES}'")
++if(NOT CMAKE_CUDA_ARCHITECTURES MATCHES "^(120a|121a)(-real)?$")
++  message(FATAL_ERROR "Requested unsupported Blackwell architecture '${CMAKE_CUDA_ARCHITECTURES}'")
+ endif()
+ 
+ project(infernix LANGUAGES C CXX CUDA)
+diff --git a/cmake/GenerateBuildId.cmake b/cmake/GenerateBuildId.cmake
+index 47dcaa1..2d9f269 100644
+--- a/cmake/GenerateBuildId.cmake
++++ b/cmake/GenerateBuildId.cmake
+@@ -30,7 +30,7 @@
+ 
+ set(INFERNIX_PRODUCT_ROOTS src include apps cmake third_party)
+ 
+-if(ENV{INFERNIX_BUILD_ID})
++if(DEFINED ENV{INFERNIX_BUILD_ID} AND NOT "$ENV{INFERNIX_BUILD_ID}" STREQUAL "")
+   set(_id "$ENV{INFERNIX_BUILD_ID}")
+ else()
+   set(_id "")
+diff --git a/cmake/InfernixTargets.cmake b/cmake/InfernixTargets.cmake
+index 0089234..b81dde8 100644
+--- a/cmake/InfernixTargets.cmake
++++ b/cmake/InfernixTargets.cmake
+@@ -6,16 +6,22 @@ function(infernix_internal_includes target)
+     ${PROJECT_SOURCE_DIR}/src)
+ endfunction()
+ 
++option(INFERNIX_CUDA_LINEINFO "Include CUDA source locations for profiling builds" OFF)
++
+ function(infernix_cuda_archive target)
+   set_target_properties(${target} PROPERTIES
+     CUDA_SEPARABLE_COMPILATION ON
+     CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+-  target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo --threads=4>)
++  target_compile_options(${target} PRIVATE
++    $<$<COMPILE_LANGUAGE:CUDA>:--threads=4>
++    $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<BOOL:${INFERNIX_CUDA_LINEINFO}>>:-lineinfo>)
+ endfunction()
+ 
+ function(infernix_cuda_non_rdc_archive target)
+   set_target_properties(${target} PROPERTIES
+     CUDA_SEPARABLE_COMPILATION OFF
+     CUDA_RESOLVE_DEVICE_SYMBOLS OFF)
+-  target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo --threads=4>)
++  target_compile_options(${target} PRIVATE
++    $<$<COMPILE_LANGUAGE:CUDA>:--threads=4>
++    $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<BOOL:${INFERNIX_CUDA_LINEINFO}>>:-lineinfo>)
+ endfunction()
+diff --git a/cmake/SplitCudaLink.sh b/cmake/SplitCudaLink.sh
+new file mode 100644
+index 0000000..4049562
+--- /dev/null
++++ b/cmake/SplitCudaLink.sh
+@@ -0,0 +1,59 @@
++#!/usr/bin/env bash
++# nvlink each CUDA operator family, then combine only the generated host stubs.
++set -euo pipefail
++args=("$@")
++start=-1
++end=-1
++for i in "${!args[@]}"; do
++  case "${args[i]}" in
++    -dlink) start=$((i + 1)) ;;
++    -o) end=$i ;;
++  esac
++done
++if ((start < 0)); then exec "$@"; fi
++if ((end <= start)); then exit 2; fi
++target=${args[end+1]}
++temp=$(mktemp -d -- "$(dirname "$target")/infernix-cuda-link-XXXXXX")
++trap 'rm -rf -- "$temp"' EXIT
++inputs=()
++for object in "${args[@]:start:end-start}"; do
++  case "$object" in
++    *.cu.o) inputs+=("$object") ;;
++    *.o) ;;
++    *) echo "Unexpected CUDA linker input $object" >&2; exit 2 ;;
++  esac
++done
++
++declare -A need_codebook
++owner=
++ninja -t deps "${inputs[@]}" > "$temp/deps"
++while IFS= read -r line; do
++  case "$line" in
++    *': #deps '*) owner=${line%%: #deps *} ;;
++    */ops/kv_cache/vq2_codec.cuh) need_codebook["$owner"]=1 ;;
++  esac
++done < "$temp/deps"
++codebook_seen=
++for object in "${inputs[@]}"; do
++  relative=${object#*infernix_ops.dir/}
++  family=${relative%%/*}
++  rest=${relative#*/}
++  if [[ -v 'need_codebook[$object]' ]]; then
++    # The VQ2 codebook has external device symbols shared by these translation units.
++    family=vq2-codebook
++    if [[ $object == */vq2_codebook.cu.o ]]; then codebook_seen=1; fi
++  elif [[ $rest == */* ]]; then
++    family+=-${rest%%/*}
++  fi
++  printf '%s\0' "$object" >> "$temp/$family.list"
++done
++if [[ -z $codebook_seen ]]; then echo "Missing VQ2 device symbol group" >&2; exit 2; fi
++outputs=()
++for list in "$temp"/*.list; do
++  mapfile -d '' -t files < "$list"
++  output=${list%.list}.o
++  "${args[@]:0:start}" "${files[@]}" -o "$output" "${args[@]:end+2}"
++  outputs+=("$output")
++  echo "CUDA module $(basename "$output") with ${#files[@]} compilation units" >&2
++done
++ld -r -o "$target" "${outputs[@]}"
+diff --git a/src/artifact/file_io.cpp b/src/artifact/file_io.cpp
+index 0053b1d..87c5f11 100644
+--- a/src/artifact/file_io.cpp
++++ b/src/artifact/file_io.cpp
+@@ -1,9 +1,11 @@
++#include "core/ssd_weights.h"
+ #include "artifact/file_io.h"
+ 
+ #include "artifact/framing.h"
+ #include "artifact/schema.h"
+ 
+ #include <algorithm>
++#include <array>
+ #include <limits>
+ #include <utility>
+ #include <vector>
+@@ -33,7 +35,7 @@ off_t file_offset(std::uint64_t offset) {
+ 
+ 
+ InputFile::InputFile(std::filesystem::path path) : path_(std::move(path)) {
+-    fd_ = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
++    fd_ = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC | (ssd_only_weights() ? O_DIRECT : 0));
+     if (fd_ < 0) { fail(path_, "open"); }
+ 
+     struct stat status {};
+@@ -62,6 +64,25 @@ void InputFile::read_exact(std::uint64_t offset, std::span<std::byte> destinatio
+     if (offset > bytes_ || destination.size() > bytes_ - offset) {
+         throw ArtifactError(path_.string() + ": read exceeds file length");
+     }
++    if (ssd_only_weights()) {
++        alignas(kPayloadAlignment) std::array<std::byte, 65536> page;
++        volatile std::byte* prefault = page.data();
++        for (std::size_t i = 0; i < page.size(); i += kPayloadAlignment) { prefault[i] = std::byte{0}; }
++        while (!destination.empty()) {
++            const auto begin = offset - offset % kPayloadAlignment;
++            const auto skip = static_cast<std::size_t>(offset - begin);
++            const auto needed = std::min(destination.size(), page.size() - skip);
++            const auto n = align_up(skip + needed, kPayloadAlignment, "direct metadata read");
++            const auto got = ::pread(fd_, page.data(), n, file_offset(begin));
++            if (got < 0 && errno == EINTR) { continue; }
++            if (got < 0) { fail(path_, "direct metadata pread"); }
++            if (static_cast<std::size_t>(got) < skip + needed) { throw ArtifactError(path_.string() + ": short direct metadata read"); }
++            std::memcpy(destination.data(), page.data() + skip, needed);
++            offset += needed;
++            destination = destination.subspan(needed);
++        }
++        return;
++    }
+     while (!destination.empty()) {
+         const auto count = std::min<std::size_t>(destination.size(), 64ULL * 1024 * 1024);
+         const auto read  = ::pread(fd_, destination.data(), count, file_offset(offset));
+@@ -86,7 +107,7 @@ std::size_t InputFile::read_direct(std::uint64_t offset, std::span<std::byte> de
+         direct_fd_ = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+         // A filesystem without direct I/O (tmpfs, 9p, some FUSE mounts and Docker bind mounts)
+         // refuses O_DIRECT: the same aligned reads then go through a buffered descriptor.
+-        if (direct_fd_ < 0 && (errno == EINVAL || errno == EOPNOTSUPP)) {
++        if (direct_fd_ < 0 && !ssd_only_weights() && (errno == EINVAL || errno == EOPNOTSUPP)) {
+             direct_fd_ = ::fcntl(fd_, F_DUPFD_CLOEXEC, 0);
+         }
+         if (direct_fd_ < 0) { fail(path_, "open direct"); }
+diff --git a/src/artifact/materializer.cpp b/src/artifact/materializer.cpp
+index 2890f3d..a8d1b10 100644
+--- a/src/artifact/materializer.cpp
++++ b/src/artifact/materializer.cpp
+@@ -1,3 +1,4 @@
++#include "core/ssd_weights.h"
+ #include "artifact/materializer.h"
+ 
+ #include "artifact/framing.h"
+@@ -615,9 +616,9 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
+             "direct bytes");
+     }
+     const auto slot_bytes =
+-        static_cast<std::size_t>(std::min<std::uint64_t>(kSlotBytes, aligned_bytes));
++        static_cast<std::size_t>(std::min<std::uint64_t>(ssd_only_weights() ? 8ULL * 1024 * 1024 : kSlotBytes, aligned_bytes));
+     const auto slot_count = static_cast<std::size_t>(
+-        std::min<std::uint64_t>(kMaximumSlotCount, 1 + (aligned_bytes - 1) / slot_bytes));
++        std::min<std::uint64_t>(ssd_only_weights() ? 2 : kMaximumSlotCount, 1 + (aligned_bytes - 1) / slot_bytes));
+     std::vector<std::unique_ptr<Slot>> slots;
+     out.stats_.peak_staging_bytes = slot_bytes * slot_count;
+     StartupPhaseScope pin_phase(observer, StartupPhase::WeightsStagingPin,
+diff --git a/src/core/device.cu b/src/core/device.cu
+index c306a14..de4ebf5 100644
+--- a/src/core/device.cu
++++ b/src/core/device.cu
+@@ -3,6 +3,9 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <cstdint>
++#if defined(__x86_64__)
++#include <immintrin.h>
++#endif
+ 
+ #include <cstdio>
+ #include <cstdlib>
+@@ -614,6 +617,10 @@ void wait_pinned_word(const std::uint32_t* pinned_ready, const std::uint32_t* de
+ void publish_pinned_word(std::uint32_t* pinned_ready, std::uint32_t value) noexcept {
+     // The release fence orders the prior writes before the ready flag on every target, and on
+     // AArch64 it lowers to the DMB ISHST that makes them visible to the device.
++#if defined(__x86_64__)
++    // Publish write-combined, GPU-mapped memory before the ready flag over PCIe.
++    _mm_sfence();
++#endif
+     std::atomic_thread_fence(std::memory_order_release);
+     *static_cast<volatile std::uint32_t*>(pinned_ready) = value;
+ }
+diff --git a/src/core/read_only_file_posix.cpp b/src/core/read_only_file_posix.cpp
+index 5066f68..81df133 100644
+--- a/src/core/read_only_file_posix.cpp
++++ b/src/core/read_only_file_posix.cpp
+@@ -1,3 +1,4 @@
++#include "core/ssd_weights.h"
+ #include "core/read_only_file.h"
+ 
+ #include <algorithm>
+@@ -87,7 +88,7 @@ struct ReadOnlyFile::Impl {
+         fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+         // A filesystem without direct I/O (tmpfs, 9p, some FUSE mounts and Docker bind mounts)
+         // refuses O_DIRECT: the same aligned reads, AIO included, then go through the page cache.
+-        if (fd < 0 && (errno == EINVAL || errno == EOPNOTSUPP)) {
++        if (fd < 0 && !ssd_only_weights() && (errno == EINVAL || errno == EOPNOTSUPP)) {
+             fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+         }
+         if (fd < 0) {
+diff --git a/src/core/ssd_weights.h b/src/core/ssd_weights.h
+new file mode 100644
+index 0000000..fa32426
+--- /dev/null
++++ b/src/core/ssd_weights.h
+@@ -0,0 +1,14 @@
++#pragma once
++
++#include <cstdlib>
++#include <string_view>
++
++namespace infernix {
++inline bool ssd_only_weights() noexcept {
++    static const bool enabled = [] {
++        const char* value = std::getenv("INFERNIX_SSD_ONLY_WEIGHTS");
++        return value != nullptr && std::string_view(value) == "1";
++    }();
++    return enabled;
++}
++} // namespace infernix
+diff --git a/src/models/inkling2/execution/dspark.cpp b/src/models/inkling2/execution/dspark.cpp
+index 9f0bf8c..3a07265 100644
+--- a/src/models/inkling2/execution/dspark.cpp
++++ b/src/models/inkling2/execution/dspark.cpp
+@@ -23,7 +23,8 @@ constexpr std::int32_t kFRing  = 16; // the Markov context ring's rows a lane (>
+ std::size_t align(std::size_t v) { return (v + 255) / 256 * 256; }
+ 
+ std::int32_t full_splits(std::uint32_t max_context) { return ik::dspark_attention_splits(false, max_context); }
+-const std::int32_t kSlidingSplits = ik::dspark_attention_splits(true, 0); // 9
++// Query the current device only when an Inkling drafter is planned or used.
++std::int32_t sliding_splits() { return ik::dspark_attention_splits(true, 0); }
+ 
+ // The drafter's device buffers in order, each through add(pointer, bytes).
+ struct Layout {
+@@ -52,7 +53,7 @@ std::vector<std::pair<void**, std::size_t>> workspace_items(Layout& b, std::uint
+             item(b.h, kB * kI * 2),           item(b.final_rows, kB * kH * 2),
+             item(b.base, static_cast<std::size_t>(kB) * vocab * 4), // a block's rows (a round of several rows' head)
+             item(b.attention_scratch,
+-                 ik::dspark_attention_scratch_bytes(std::max(full_splits(max_context), kSlidingSplits))),
++                 ik::dspark_attention_scratch_bytes(std::max(full_splits(max_context), sliding_splits()))),
+             item(b.markov_scratch, ik::dspark_markov_scratch_bytes(static_cast<std::int32_t>(vocab))),
+             item(b.head_x8,
+                  static_cast<std::size_t>(kB) * ik::projection_a8_column_words(std::max({kH, kQ, kI})) * 4)};
+@@ -384,7 +385,7 @@ void Drafter::draft_blocks(std::int32_t blocks, std::int32_t steps, cudaStream_t
+         at.table          = full_.table;
+         at.table_stride   = full_.table_stride;
+         at.int8           = o.sliding ? ik::DSparkInt8Cache{} : full_.int8;
+-        at.splits         = o.sliding ? kSlidingSplits : full_splits_;
++        at.splits         = o.sliding ? sliding_splits() : full_splits_;
+         at.round          = round;
+         at.scratch        = w.attention_scratch;
+         at.out            = w.attention;
+diff --git a/src/models/qwen3_5/frontend/chat_template.cpp b/src/models/qwen3_5/frontend/chat_template.cpp
+index fb53cf6..b9609c4 100644
+--- a/src/models/qwen3_5/frontend/chat_template.cpp
++++ b/src/models/qwen3_5/frontend/chat_template.cpp
+@@ -64,14 +64,14 @@ std::string_view accepted_effort(std::string_view requested, std::uint8_t accept
+ }
+ 
+ std::uint8_t probe_accepted_efforts(const text::JinjaTemplate& compiled,
+-                                    const Json& special_tokens) {
++                                    const Json& special_tokens, bool& use_off) {
+     std::vector<std::string> control_variables;
+     for (const auto& item : special_tokens.items()) control_variables.push_back(item.key());
+     const text::TemplateRenderOptions execution{.control_variables = control_variables};
+     const Json messages = Json::array({Json{{"role", "user"}, {"content", "probe"}}});
+-    const auto renders  = [&](std::optional<std::string_view> effort) {
++    const auto renders  = [&](std::optional<std::string_view> effort, bool thinking = true) {
+         Json context               = Json::object();
+-        context["enable_thinking"] = true;
++        context["enable_thinking"] = thinking;
+         if (effort) context["reasoning_effort"] = *effort;
+         context["continue_final_message"] = false;
+         context["messages"]               = messages;
+@@ -84,6 +84,9 @@ std::uint8_t probe_accepted_efforts(const text::JinjaTemplate& compiled,
+             return false;
+         }
+     };
++    // OpenAI's disabled effort is "none". Qwen4 spells it "off" in Jinja.
++    // Preserve the protocol spelling for templates which already accept it.
++    use_off = !renders("none", false) && renders("off", false);
+     constexpr std::uint8_t kAll = (1U << kThinkingEfforts.size()) - 1U;
+     // A template that cannot render the probe at all says nothing about its efforts.
+     if (!renders(std::nullopt)) return kAll;
+@@ -141,7 +144,7 @@ void merge_option(Json& context, std::string_view key, const Json& value) {
+ }
+ 
+ Json template_parameters(const ChatRenderOptions& options, const Json& special_tokens,
+-                         std::uint8_t accepted_efforts) {
++                         std::uint8_t accepted_efforts, bool use_off) {
+     Json context = options.chat_template_kwargs_json.empty()
+                        ? Json::object()
+                        : Json::parse(options.chat_template_kwargs_json);
+@@ -189,6 +192,7 @@ Json template_parameters(const ChatRenderOptions& options, const Json& special_t
+         // render as the nearest effort the template accepts.
+         if (!thinking) {
+             context["enable_thinking"] = false;
++            if (use_off) context["reasoning_effort"] = "off";
+         } else {
+             const std::string requested = effort.get<std::string>();
+             context["reasoning_effort"] = accepted_effort(requested, accepted_efforts);
+@@ -264,7 +268,7 @@ CompiledChatTemplate CompiledChatTemplate::resolve(std::string_view source, std:
+                                                    Json special_tokens) {
+     CompiledChatTemplate result(text::JinjaTemplate(std::string(source), std::move(source_name)),
+                                 std::move(special_tokens));
+-    result.accepted_efforts_ = probe_accepted_efforts(result.compiled_, result.special_tokens_);
++    result.accepted_efforts_ = probe_accepted_efforts(result.compiled_, result.special_tokens_, result.use_off_);
+     result.role_support_     = probe_role_support(result.compiled_, result.special_tokens_);
+     return result;
+ }
+@@ -314,7 +318,7 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
+         throw std::invalid_argument(
+             "next-turn history requires text messages ending with an assistant reply");
+     }
+-    Json context = template_parameters(options, special_tokens_, accepted_efforts_);
++    Json context = template_parameters(options, special_tokens_, accepted_efforts_, use_off_);
+     if (continuation) {
+         const auto& final = messages.back();
+         // A final assistant turn may carry reasoning or tool calls: an agent client hands back the
+diff --git a/src/models/qwen3_5/frontend/chat_template.h b/src/models/qwen3_5/frontend/chat_template.h
+index 527a1f5..41d00ba 100644
+--- a/src/models/qwen3_5/frontend/chat_template.h
++++ b/src/models/qwen3_5/frontend/chat_template.h
+@@ -163,6 +163,7 @@ private:
+     // raising, found by rendering each once at resolve. A rejected effort renders as the nearest
+     // accepted one. Every bit is set until probing ends and whenever the probe cannot render.
+     std::uint8_t accepted_efforts_ = 0x3f;
++    bool use_off_ = false;
+     // Measured by rendering each instruction position once at resolve; see role_support().
+     ChatTemplateRoleSupport role_support_;
+ };
+diff --git a/src/models/qwen4_exp/load.cpp b/src/models/qwen4_exp/load.cpp
+index 70d3774..ddb6a95 100644
+--- a/src/models/qwen4_exp/load.cpp
++++ b/src/models/qwen4_exp/load.cpp
+@@ -1,3 +1,4 @@
++#include "core/ssd_weights.h"
+ #include "models/qwen4_exp/load.h"
+ 
+ #include "artifact/binder.h"
+@@ -205,7 +206,7 @@ TextWeights bind_text(Bindings& b, const TextConfig& c, Residency experts) {
+     // BF16 rows, or a GGUF import's IQ4_XS rows (Parameters checks the format).
+     out.token_embedding = b.parameter("text/token_embedding", {v, h}, {},
+                                       c.ggml_weights ? std::nullopt : std::optional<QType>(QType::BF16),
+-                                      Residency::HostPinned);
++                                      ssd_only_weights() ? Residency::Device : Residency::HostPinned);
+     out.output_head = b.parameter("text/output_head", {v, h}, "text/final_hidden");
+     out.final_mixer = bind_hc(b, c, "text/final_mixer/", false);
+     for (std::uint32_t i = 0; i < c.num_hidden_layers; ++i) {
+@@ -717,7 +718,7 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
+             throw ArtifactError("Qwen4Exp: exact expert banks are A16 only (no activation scales)");
+         }
+     }
+-    {
++    if (!ssd_only_weights()) {
+         // The embedding's stored objects: BF16 rows, or a GGUF import's IQ4_XS rows.
+         std::vector<artifact::ObjectHandle> objects;
+         for (const auto& part : bindings.weights.at(out->weights.token_embedding.index).reference.binding.parts) {
+@@ -762,6 +763,20 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
+     out->info.provenance_json = reader.directory().provenance.dump();
+     out->info.artifact_id     = reader.artifact_id();
+     if (out->draft_reader) { out->info.draft_artifact_id = out->draft_reader->artifact_id(); }
++    if (ssd_only_weights()) {
++        const auto validate_storage = [](const artifact::MaterializationPlan& plan) {
++            if (plan.pinned_capacity_bytes != 0) {
++                throw ArtifactError("SSD-only mode forbids pinned model weights");
++            }
++            for (const auto& entry : plan.host_objects) {
++                if (!std::holds_alternative<artifact::ResourceObject>(plan.source->directory().object(entry.object))) {
++                    throw ArtifactError("SSD-only mode allows only tokenizer and template resources in host storage");
++                }
++            }
++        };
++        validate_storage(out->materialization);
++        if (out->draft_materialization) { validate_storage(*out->draft_materialization); }
++    }
+     return LoadPlan(std::move(out));
+ }
+ 
+diff --git a/src/models/qwen4_exp/model.h b/src/models/qwen4_exp/model.h
+index 86ab826..9477461 100644
+--- a/src/models/qwen4_exp/model.h
++++ b/src/models/qwen4_exp/model.h
+@@ -48,6 +48,10 @@ public:
+     [[nodiscard]] const BoundWeight& weight(WeightId id) const { return bound_.at(id.index); }
+     [[nodiscard]] std::span<const BoundWeight> weight_data() const noexcept { return bound_; }
+     [[nodiscard]] std::span<const ExpertBank> expert_banks() const noexcept { return banks_; }
++    // Once Parameters has uploaded these conversion results, a fully device-resident model no longer needs them.
++    void release_host_expert_scales() noexcept {
++        for (auto& bank : banks_) { decltype(bank.scales){}.swap(bank.scales); }
++    }
+     // With LoadOptions::stream_experts: where each record lies in the artifact (the banks then
+     // hold no records, only their layout and multipliers).
+     [[nodiscard]] const std::optional<ExpertStore>& expert_store() const noexcept { return expert_store_; }
+diff --git a/src/models/qwen4_exp/program/ngram_volume.cpp b/src/models/qwen4_exp/program/ngram_volume.cpp
+index 220e22f..8a7ef0a 100644
+--- a/src/models/qwen4_exp/program/ngram_volume.cpp
++++ b/src/models/qwen4_exp/program/ngram_volume.cpp
+@@ -163,6 +163,11 @@ struct NgramVolume::ReaderPool {
+     }
+ };
+ 
++void NgramVolume::clear_direct_io_buffers() noexcept {
++    std::fill(ring_storage_.begin(), ring_storage_.end(), std::byte{});
++    std::fill(parallel_storage_.begin(), parallel_storage_.end(), std::byte{});
++}
++
+ NgramVolume::~NgramVolume()                                = default;
+ NgramVolume::NgramVolume(NgramVolume&&) noexcept            = default;
+ NgramVolume& NgramVolume::operator=(NgramVolume&&) noexcept = default;
+@@ -174,7 +179,10 @@ NgramVolume::NgramVolume(const std::filesystem::path& path, const NgramTableConf
+                        temporary_switches::flag("INFERNIX_TMP_NGRAM_PARALLEL_GATHER");
+     scatter_ = !temporary_switches::value("INFERNIX_TMP_NGRAM_SCATTER").has_value() ||
+                temporary_switches::flag("INFERNIX_TMP_NGRAM_SCATTER");
+-    if (!resident) {
++    if (ssd_only_weights() && (resident || requested_cache_bytes != 0)) {
++        throw std::invalid_argument("SSD-only n-gram volume requires nonresident rows and zero cache");
++    }
++    if (!resident && cache_bytes(table, requested_cache_bytes) != 0) {
+         cache_bits_                  = cache_bits(table, requested_cache_bytes);
+         const unsigned set_bits      = cache_bits_ - kCacheWayBits;
+         cache_set_shift_             = 32U - set_bits;
+@@ -190,7 +198,7 @@ NgramVolume::NgramVolume(const std::filesystem::path& path, const NgramTableConf
+     const auto base = reinterpret_cast<std::uintptr_t>(ring_storage_.data());
+     ring_           = ring_storage_.data() + ((4096 - base % 4096) % 4096);
+     pool_           = std::make_unique<ReaderPool>(kReadThreads);
+-    if (!resident) {
++    if (cache_) {
+         const std::size_t total_bytes = cache_->size();
+         const std::size_t pages       = (total_bytes + 4095) / 4096;
+         pool_->run(kReadThreads, [&](std::size_t t, std::size_t n_threads) {
+@@ -199,6 +207,8 @@ NgramVolume::NgramVolume(const std::filesystem::path& path, const NgramTableConf
+             if (lo < hi) { cache_->prefault(lo, hi); }
+         });
+         (void)cache_->try_pin_if_integrated_uma();
++    }
++    if (!resident) {
+         const std::size_t ring_bytes = kParallelInFlight * table.block_bytes;
+         parallel_storage_.assign(kReadThreads * ring_bytes + 4096, std::byte{0});
+         const auto pbase = reinterpret_cast<std::uintptr_t>(parallel_storage_.data());
+@@ -373,7 +383,12 @@ void NgramVolume::read_rows(std::span<const std::uint32_t> rows, std::span<std::
+         return;
+     }
+     misses_.clear();
+-    if (parallel_gather_ && rows.size() >= kParallelGatherRows) {
++    if (!cache_) {
++        for (std::size_t i = 0; i < rows.size(); ++i) {
++            if (rows[i] >= table_.rows) { throw std::out_of_range("n-gram row id outside the table"); }
++            misses_.push_back((static_cast<std::uint64_t>(rows[i] / table_.rows_per_block) << 32U) | i);
++        }
++    } else if (parallel_gather_ && rows.size() >= kParallelGatherRows) {
+         std::array<std::vector<std::uint64_t>, kReadThreads> local_misses;
+         std::array<std::uint64_t, kReadThreads> local_hits{};
+         pool_->run(kReadThreads, [&](std::size_t t, std::size_t n_threads) {
+@@ -469,7 +484,7 @@ void NgramVolume::read_rows(std::span<const std::uint32_t> rows, std::span<std::
+                     }
+                 });
+         });
+-        if (parallel_gather_ && misses_.size() >= kParallelGatherRows) {
++        if (cache_ && parallel_gather_ && misses_.size() >= kParallelGatherRows) {
+             pool_->run(kReadThreads, [&](std::size_t t, std::size_t n_threads) {
+                 for (const std::uint64_t miss : misses_) {
+                     const auto i          = static_cast<std::size_t>(miss & 0xFFFFFFFFULL);
+@@ -479,7 +494,7 @@ void NgramVolume::read_rows(std::span<const std::uint32_t> rows, std::span<std::
+                     }
+                 }
+             });
+-        } else {
++        } else if (cache_) {
+             for (const std::uint64_t miss : misses_) {
+                 const auto i = static_cast<std::size_t>(miss & 0xFFFFFFFFULL);
+                 insert_cache(rows[i], out.data() + i * row_bytes, row_bytes);
+@@ -497,7 +512,7 @@ void NgramVolume::read_rows(std::span<const std::uint32_t> rows, std::span<std::
+                 const auto i         = static_cast<std::size_t>(misses_[m] & 0xFFFFFFFFULL);
+                 const std::byte* row = block.data() + (rows[i] % table_.rows_per_block) * row_bytes;
+                 std::memcpy(out.data() + i * row_bytes, row, row_bytes);
+-                insert_cache(rows[i], row, row_bytes);
++                if (cache_) { insert_cache(rows[i], row, row_bytes); }
+             }
+         });
+     counters_.reads += offsets_.size();
+@@ -517,6 +532,11 @@ void NgramVolume::resolve_slots(std::span<const std::uint32_t> rows, std::span<s
+     if (fallback_out.size() != rows.size() * row_bytes) {
+         throw std::invalid_argument("n-gram slots: fallback buffer size differs from the row count");
+     }
++    if (!cache_) {
++        read_rows(rows, fallback_out);
++        std::fill(out_slots.begin(), out_slots.end(), kStagingSlotBit);
++        return;
++    }
+     if (rows.empty()) {
+         if (!keep_pinned && !pinned_slots_.empty()) { unpin_slots(); }
+         return;
+@@ -732,6 +752,7 @@ void NgramVolume::resolve_slots(std::span<const std::uint32_t> rows, std::span<s
+ }
+ 
+ bool NgramVolume::cached(std::span<const std::uint32_t> rows) noexcept {
++    if (!cache_ && !resident_) { return rows.empty(); }
+     if (resident_) {
+         for (const std::uint32_t row : rows) {
+             if (row >= table_.rows) { return false; }
+diff --git a/src/models/qwen4_exp/program/ngram_volume.h b/src/models/qwen4_exp/program/ngram_volume.h
+index 85329a8..547d0f2 100644
+--- a/src/models/qwen4_exp/program/ngram_volume.h
++++ b/src/models/qwen4_exp/program/ngram_volume.h
+@@ -11,6 +11,7 @@
+ // depth 16 ~880K (fn/probes/ioring_bench.cpp; the volume must not be mapped, design §19.3.8 F9).
+ 
+ #include "core/host_memory.h"
++#include "core/ssd_weights.h"
+ #include "core/read_only_file.h"
+ #include "models/qwen4_exp/config.h"
+ 
+@@ -53,8 +54,11 @@ public:
+     [[nodiscard]] const void* cache_device_ptr() const noexcept {
+         return cache_ ? cache_->device_data() : nullptr;
+     }
++    // Once every request and its asynchronous copy has completed.
++    void clear_direct_io_buffers() noexcept;
++
+     [[nodiscard]] std::uint32_t cache_slot_count() const noexcept {
+-        return resident_ ? 0U : static_cast<std::uint32_t>(std::size_t{1} << cache_bits_);
++        return cache_ ? static_cast<std::uint32_t>(std::size_t{1} << cache_bits_) : 0U;
+     }
+     // Empty when a resident table is locked in RAM; otherwise the OS's reason (it still serves rows, but
+     // Windows may page it out under memory pressure).
+@@ -108,6 +112,7 @@ public:
+     }
+     [[nodiscard]] static std::uint64_t cache_bytes(const NgramTableConfig& table,
+                                                    std::uint64_t requested_cache_bytes = 0) noexcept {
++        if (ssd_only_weights() && requested_cache_bytes == 0) { return 0; }
+         return (std::uint64_t{1} << cache_bits(table, requested_cache_bytes)) * table.row_bytes;
+     }
+ 
+diff --git a/src/models/qwen4_exp/program/program.h b/src/models/qwen4_exp/program/program.h
+index 01d19ed..28c9c14 100644
+--- a/src/models/qwen4_exp/program/program.h
++++ b/src/models/qwen4_exp/program/program.h
+@@ -551,7 +551,7 @@ struct ProgramOptions {
+     // EXPERIMENTAL (env-gated): the expert banks live in DEVICE memory (the load bound them
+     // Residency::Device), one draw per byte on unified DRAM. With every record already where the
+     // kernels run, nothing needs framing, streaming, staging or CPU service -- the frame tables
+-    // stay -1 and every read goes straight to the bank. Implies `integrated`.
++    // stay -1 and every read goes straight to the bank.
+     bool device_experts = false;
+     // The GPU draws on the same physical memory as the host (GB10 / Grace: `integrated`). The CPU
+     // miss-service exists to take compute off a link that has to carry the record: a discrete card
+diff --git a/src/models/qwen4_exp/program/program_impl.h b/src/models/qwen4_exp/program/program_impl.h
+index cfe862a..06958bf 100644
+--- a/src/models/qwen4_exp/program/program_impl.h
++++ b/src/models/qwen4_exp/program/program_impl.h
+@@ -4524,6 +4524,7 @@ private:
+                 cross_request_proposer_->ingest(std::span<const std::int32_t>(lane.history).last(keep));
+             } catch (...) {}
+         }
++        if (ssd_only_weights()) { std::fill(lane.history.begin(), lane.history.end(), 0); }
+         lane.history.clear();
+         lane.history.shrink_to_fit();
+         lane.cross_cursor = {};
+@@ -4549,6 +4550,16 @@ private:
+         }
+         kv_busy();
+         try { shrink_kv(); } catch (...) {}
++        // A discrete board has consumed these direct-I/O rows when all lanes and
++        // their transfers are idle. Keep the small aligned scratch allocation.
++        if (ssd_only_weights() &&
++            std::all_of(lanes_.begin(), lanes_.end(), [](const Lane& other) { return other.phase == Phase::Free; })) {
++            if (cudaStreamSynchronize(device_.stream) == cudaSuccess) {
++                std::memset(host_io() + io_layout_.ngram, 0, io_layout_.mtp_ids - io_layout_.ngram);
++                std::fill(ngram_stage_scratch_.begin(), ngram_stage_scratch_.end(), std::byte{});
++                volume_.clear_direct_io_buffers();
++            }
++        }
+         // A cache a failure may have left wrong state in (prefix_withdraw could not tell its entries
+         // apart) is emptied once no lane maps it.
+         if (clear_prefix_on_release_ && prefix_ && !in_transaction() &&
+@@ -4800,6 +4811,10 @@ private:
+                 src_col += count;
+             }
+         }
++        if (ssd_only_weights() && !ngram_stage_scratch_.empty()) {
++            std::fill(ngram_stage_scratch_.begin(), ngram_stage_scratch_.end(), std::byte{});
++            ngram_stage_scratch_.clear();
++        }
+         const NgramVolume::Counters& after = volume_.counters();
+         const std::uint64_t d_rows         = after.rows - before.rows;
+         const std::uint64_t d_hits         = after.hits - before.hits;
+diff --git a/src/models/qwen4_exp/program/vision_program.cpp b/src/models/qwen4_exp/program/vision_program.cpp
+index 2cd4bf8..861373f 100644
+--- a/src/models/qwen4_exp/program/vision_program.cpp
++++ b/src/models/qwen4_exp/program/vision_program.cpp
+@@ -4,6 +4,7 @@
+ // prefill calls scatter the handoff's embeddings, and the handoff returns to the expert cache once the
+ // prompt's last call is enqueued (or the lane is released).
+ 
++#include <cstdlib>
+ #include "models/qwen4_exp/program/program_impl.h"
+ 
+ #include <algorithm>
+@@ -84,7 +85,11 @@ std::uint64_t ProgramImpl::vision_lendable() const noexcept {
+     } else {
+         std::size_t free_bytes = 0, total_bytes = 0;
+         if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess) {
+-            constexpr std::size_t kHeadroom = 1ULL << 30;
++            // A discrete board allocates its working set at startup and may lend more of what is left.
++            static const std::size_t kHeadroom = [] {
++                const char* text = std::getenv("INFERNIX_VISION_HEADROOM_MIB");
++                return text != nullptr ? static_cast<std::size_t>(std::strtoull(text, nullptr, 10)) << 20 : 1ULL << 30;
++            }();
+             bytes = free_bytes > kHeadroom ? static_cast<std::uint64_t>(free_bytes - kHeadroom) : 0U;
+         }
+     }
+diff --git a/src/ops/CMakeLists.txt b/src/ops/CMakeLists.txt
+index ef8e696..d40195e 100644
+--- a/src/ops/CMakeLists.txt
++++ b/src/ops/CMakeLists.txt
+@@ -2,6 +2,12 @@
+ add_library(infernix_ops STATIC)
+ infernix_internal_includes(infernix_ops)
+ infernix_cuda_archive(infernix_ops)
++option(INFERNIX_SPLIT_CUDA_MODULES "Load operator families as independent CUDA modules" OFF)
++if(INFERNIX_SPLIT_CUDA_MODULES)
++  set_property(TARGET infernix_ops PROPERTY RULE_LAUNCH_LINK
++    "/bin/bash ${PROJECT_SOURCE_DIR}/cmake/SplitCudaLink.sh")
++endif()
++
+ target_link_libraries(infernix_ops PUBLIC infernix_core PRIVATE infernix_nvfp4_non_rdc)
+ if(INFERNIX_CUDA_LINEINFO)
+   set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/launcher/kernel_images.cu"
+diff --git a/src/runtime/engine/qwen4_exp_instance.cpp b/src/runtime/engine/qwen4_exp_instance.cpp
+index c0e9948..6eeb4d0 100644
+--- a/src/runtime/engine/qwen4_exp_instance.cpp
++++ b/src/runtime/engine/qwen4_exp_instance.cpp
+@@ -1,3 +1,4 @@
++#include "core/ssd_weights.h"
+ #include "runtime/engine/qwen4_exp_instance.h"
+ 
+ #include "artifact/reader.h"
+@@ -152,7 +153,9 @@ Qwen4ExpInstance::Qwen4ExpInstance(std::unique_ptr<models::qwen4_exp::Model> sou
+                                                .vision_max_merged_tokens = options.vision_max_merged_tokens,
+                                                .ngram_sources_enabled    = options.speculative.ngram_draft_tokens != 0,
+                                                .thinking_budget_message  = options.thinking_budget_message})),
+-      capacity(options.max_context) {}
++      capacity(options.max_context) {
++    if (ssd_only_weights()) { model->release_host_expert_scales(); }
++}
+ 
+ Qwen4ExpInstance::~Qwen4ExpInstance() = default;
+ 
+@@ -177,10 +180,23 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
+             device_experts = false;
+             report(options, DiagnosticLevel::Info,
+                    "INFERNIX_EXPERTS_ON_GPU=0: using the pinned-host expert path");
+-        } else { // explicit opt-in, honoured on a discrete GPU too (the load fails if VRAM is short)
++        } else if (!integrated) {
++            // Explicit full residency on discrete Blackwell avoids PCIe expert traffic.
++            // The existing device plan validates weights, scratch and headroom against VRAM.
+             device_experts = true;
++            report(options, DiagnosticLevel::Info,
++                   "INFERNIX_EXPERTS_ON_GPU=1: using resident experts in discrete VRAM");
+         }
+     }
++    // SSD-only mode bounds host memory: a prefix cache must state its Host tier explicitly.
++    if (ssd_only_weights() && (!device_experts || options.ngram_residency != NgramResidency::Volume ||
++            options.ngram_cache_bytes != 0 || (options.context_cache.enabled && options.context_cache.host_capacity_auto))) {
++        throw std::invalid_argument("SSD-only mode requires resident experts, a volume with zero row cache, and an explicit --host-context-mib");
++    }
++    if (device_experts && options.enable_vision && options.vision_offload == VisionOffload::On) {
++        report(options, DiagnosticLevel::Info,
++               "experts-on-GPU keeps vision weights on device instead of offloading them");
++    }
+     const auto qwen4_load = [&](bool stream_experts) {
+         auto load = models::load_options(options, models::Architecture::Qwen4Exp);
+         if (options.purpose == EnginePurpose::Generation && options.fast_paths && !options.lossless) {
+diff --git a/src/serve/openai_chat_http.cpp b/src/serve/openai_chat_http.cpp
+index cf20dd9..75f4382 100644
+--- a/src/serve/openai_chat_http.cpp
++++ b/src/serve/openai_chat_http.cpp
+@@ -49,6 +49,8 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
+     };
+ 
+     const std::uint64_t req_id = ++request_seq_;
++    // Correlate a chat stream with the numeric ID in the bounded metrics history.
++    res.set_header("x-infernix-telemetry-id", std::to_string(req_id));
+     RequestLogMetadata metadata{.http_request_id        = res.get_header_value("x-request-id"),
+                                 .model                  = request.model,
+                                 .stream                 = request.stream,
+diff --git a/src/serve/openai_responses_http.cpp b/src/serve/openai_responses_http.cpp
+index e9e10f0..3fa83e2 100644
+--- a/src/serve/openai_responses_http.cpp
++++ b/src/serve/openai_responses_http.cpp
+@@ -1,3 +1,4 @@
++#include "core/ssd_weights.h"
+ #include "serve/http_server.h"
+ 
+ #include "serve/http_transport.h"
+@@ -379,6 +380,7 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
+         limits.default_max_tokens = options_.default_max_tokens;
+         const auto body           = parse_json_body(req);
+         request                   = parse_openai_responses_create_request(body, limits);
++        if (ssd_only_weights()) { request.store = false; }
+         request.prompt.model = resolve_openai_model(request.prompt.model, public_model_id_, options_.any_model_name);
+         resolved = resolve_openai_responses_prompt(request.prompt, openai_responses_store_);
+         resolved.generation.ngram_session = resolve_ngram_session(req, body, options_);
