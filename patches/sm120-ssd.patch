@@ -314,7 +314,7 @@ index 9f0bf8c..3a07265 100644
          at.scratch        = w.attention_scratch;
          at.out            = w.attention;
 diff --git a/src/models/qwen3_5/frontend/chat_template.cpp b/src/models/qwen3_5/frontend/chat_template.cpp
-index fb53cf6..b9609c4 100644
+index 4a83016..755f9cd 100644
 --- a/src/models/qwen3_5/frontend/chat_template.cpp
 +++ b/src/models/qwen3_5/frontend/chat_template.cpp
 @@ -64,14 +64,14 @@ std::string_view accepted_effort(std::string_view requested, std::uint8_t accept
@@ -345,7 +345,7 @@ index fb53cf6..b9609c4 100644
      constexpr std::uint8_t kAll = (1U << kThinkingEfforts.size()) - 1U;
      // A template that cannot render the probe at all says nothing about its efforts.
      if (!renders(std::nullopt)) return kAll;
-@@ -141,7 +144,7 @@ void merge_option(Json& context, std::string_view key, const Json& value) {
+@@ -214,7 +217,7 @@ void merge_option(Json& context, std::string_view key, const Json& value) {
  }
  
  Json template_parameters(const ChatRenderOptions& options, const Json& special_tokens,
@@ -354,7 +354,7 @@ index fb53cf6..b9609c4 100644
      Json context = options.chat_template_kwargs_json.empty()
                         ? Json::object()
                         : Json::parse(options.chat_template_kwargs_json);
-@@ -189,6 +192,7 @@ Json template_parameters(const ChatRenderOptions& options, const Json& special_t
+@@ -262,6 +265,7 @@ Json template_parameters(const ChatRenderOptions& options, const Json& special_t
          // render as the nearest effort the template accepts.
          if (!thinking) {
              context["enable_thinking"] = false;
@@ -362,16 +362,16 @@ index fb53cf6..b9609c4 100644
          } else {
              const std::string requested = effort.get<std::string>();
              context["reasoning_effort"] = accepted_effort(requested, accepted_efforts);
-@@ -264,7 +268,7 @@ CompiledChatTemplate CompiledChatTemplate::resolve(std::string_view source, std:
+@@ -337,7 +341,7 @@ CompiledChatTemplate CompiledChatTemplate::resolve(std::string_view source, std:
                                                     Json special_tokens) {
      CompiledChatTemplate result(text::JinjaTemplate(std::string(source), std::move(source_name)),
                                  std::move(special_tokens));
 -    result.accepted_efforts_ = probe_accepted_efforts(result.compiled_, result.special_tokens_);
 +    result.accepted_efforts_ = probe_accepted_efforts(result.compiled_, result.special_tokens_, result.use_off_);
      result.role_support_     = probe_role_support(result.compiled_, result.special_tokens_);
-     return result;
- }
-@@ -314,7 +318,7 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
+     result.reasoning_format_ = probe_reasoning_format(result.compiled_, result.special_tokens_);
+     result.calls_joined_ = probe_calls_joined(result.compiled_, result.special_tokens_);
+@@ -389,7 +393,7 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
          throw std::invalid_argument(
              "next-turn history requires text messages ending with an assistant reply");
      }
@@ -381,19 +381,19 @@ index fb53cf6..b9609c4 100644
          const auto& final = messages.back();
          // A final assistant turn may carry reasoning or tool calls: an agent client hands back the
 diff --git a/src/models/qwen3_5/frontend/chat_template.h b/src/models/qwen3_5/frontend/chat_template.h
-index 527a1f5..41d00ba 100644
+index 448d915..24b4f21 100644
 --- a/src/models/qwen3_5/frontend/chat_template.h
 +++ b/src/models/qwen3_5/frontend/chat_template.h
-@@ -163,6 +163,7 @@ private:
+@@ -201,6 +201,7 @@ private:
      // raising, found by rendering each once at resolve. A rejected effort renders as the nearest
      // accepted one. Every bit is set until probing ends and whenever the probe cannot render.
      std::uint8_t accepted_efforts_ = 0x3f;
 +    bool use_off_ = false;
      // Measured by rendering each instruction position once at resolve; see role_support().
      ChatTemplateRoleSupport role_support_;
- };
+     ReasoningFormat reasoning_format_;
 diff --git a/src/models/qwen4_exp/load.cpp b/src/models/qwen4_exp/load.cpp
-index 70d3774..ddb6a95 100644
+index 1948932..4283bd9 100644
 --- a/src/models/qwen4_exp/load.cpp
 +++ b/src/models/qwen4_exp/load.cpp
 @@ -1,3 +1,4 @@
@@ -410,7 +410,7 @@ index 70d3774..ddb6a95 100644
      out.output_head = b.parameter("text/output_head", {v, h}, "text/final_hidden");
      out.final_mixer = bind_hc(b, c, "text/final_mixer/", false);
      for (std::uint32_t i = 0; i < c.num_hidden_layers; ++i) {
-@@ -717,7 +718,7 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
+@@ -720,7 +721,7 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
              throw ArtifactError("Qwen4Exp: exact expert banks are A16 only (no activation scales)");
          }
      }
@@ -419,7 +419,7 @@ index 70d3774..ddb6a95 100644
          // The embedding's stored objects: BF16 rows, or a GGUF import's IQ4_XS rows.
          std::vector<artifact::ObjectHandle> objects;
          for (const auto& part : bindings.weights.at(out->weights.token_embedding.index).reference.binding.parts) {
-@@ -762,6 +763,20 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
+@@ -765,6 +766,20 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
      out->info.provenance_json = reader.directory().provenance.dump();
      out->info.artifact_id     = reader.artifact_id();
      if (out->draft_reader) { out->info.draft_artifact_id = out->draft_reader->artifact_id(); }
@@ -456,7 +456,7 @@ index 86ab826..9477461 100644
      // hold no records, only their layout and multipliers).
      [[nodiscard]] const std::optional<ExpertStore>& expert_store() const noexcept { return expert_store_; }
 diff --git a/src/models/qwen4_exp/program/ngram_volume.cpp b/src/models/qwen4_exp/program/ngram_volume.cpp
-index 220e22f..8a7ef0a 100644
+index aeb1fb1..1d0f39a 100644
 --- a/src/models/qwen4_exp/program/ngram_volume.cpp
 +++ b/src/models/qwen4_exp/program/ngram_volume.cpp
 @@ -163,6 +163,11 @@ struct NgramVolume::ReaderPool {
@@ -596,10 +596,10 @@ index 85329a8..547d0f2 100644
      }
  
 diff --git a/src/models/qwen4_exp/program/program.h b/src/models/qwen4_exp/program/program.h
-index 01d19ed..28c9c14 100644
+index 73e1074..766672d 100644
 --- a/src/models/qwen4_exp/program/program.h
 +++ b/src/models/qwen4_exp/program/program.h
-@@ -551,7 +551,7 @@ struct ProgramOptions {
+@@ -553,7 +553,7 @@ struct ProgramOptions {
      // EXPERIMENTAL (env-gated): the expert banks live in DEVICE memory (the load bound them
      // Residency::Device), one draw per byte on unified DRAM. With every record already where the
      // kernels run, nothing needs framing, streaming, staging or CPU service -- the frame tables
@@ -609,10 +609,10 @@ index 01d19ed..28c9c14 100644
      // The GPU draws on the same physical memory as the host (GB10 / Grace: `integrated`). The CPU
      // miss-service exists to take compute off a link that has to carry the record: a discrete card
 diff --git a/src/models/qwen4_exp/program/program_impl.h b/src/models/qwen4_exp/program/program_impl.h
-index cfe862a..06958bf 100644
+index 8d34fb3..194dff9 100644
 --- a/src/models/qwen4_exp/program/program_impl.h
 +++ b/src/models/qwen4_exp/program/program_impl.h
-@@ -4524,6 +4524,7 @@ private:
+@@ -4638,6 +4638,7 @@ private:
                  cross_request_proposer_->ingest(std::span<const std::int32_t>(lane.history).last(keep));
              } catch (...) {}
          }
@@ -620,7 +620,7 @@ index cfe862a..06958bf 100644
          lane.history.clear();
          lane.history.shrink_to_fit();
          lane.cross_cursor = {};
-@@ -4549,6 +4550,16 @@ private:
+@@ -4663,6 +4664,16 @@ private:
          }
          kv_busy();
          try { shrink_kv(); } catch (...) {}
@@ -637,7 +637,7 @@ index cfe862a..06958bf 100644
          // A cache a failure may have left wrong state in (prefix_withdraw could not tell its entries
          // apart) is emptied once no lane maps it.
          if (clear_prefix_on_release_ && prefix_ && !in_transaction() &&
-@@ -4800,6 +4811,10 @@ private:
+@@ -4914,6 +4925,10 @@ private:
                  src_col += count;
              }
          }
@@ -649,7 +649,7 @@ index cfe862a..06958bf 100644
          const std::uint64_t d_rows         = after.rows - before.rows;
          const std::uint64_t d_hits         = after.hits - before.hits;
 diff --git a/src/models/qwen4_exp/program/vision_program.cpp b/src/models/qwen4_exp/program/vision_program.cpp
-index 2cd4bf8..861373f 100644
+index 79a96a5..ef86f31 100644
 --- a/src/models/qwen4_exp/program/vision_program.cpp
 +++ b/src/models/qwen4_exp/program/vision_program.cpp
 @@ -4,6 +4,7 @@
@@ -660,19 +660,22 @@ index 2cd4bf8..861373f 100644
  #include "models/qwen4_exp/program/program_impl.h"
  
  #include <algorithm>
-@@ -84,7 +85,11 @@ std::uint64_t ProgramImpl::vision_lendable() const noexcept {
+@@ -82,7 +83,14 @@ std::uint64_t ProgramImpl::vision_lendable() const noexcept {
+     if (residency_ && residency_->frames() > 0) {
+         bytes = residency_->lendable_bytes();
      } else {
-         std::size_t free_bytes = 0, total_bytes = 0;
-         if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess) {
--            constexpr std::size_t kHeadroom = 1ULL << 30;
-+            // A discrete board allocates its working set at startup and may lend more of what is left.
-+            static const std::size_t kHeadroom = [] {
-+                const char* text = std::getenv("INFERNIX_VISION_HEADROOM_MIB");
-+                return text != nullptr ? static_cast<std::size_t>(std::strtoull(text, nullptr, 10)) << 20 : 1ULL << 30;
-+            }();
-             bytes = free_bytes > kHeadroom ? static_cast<std::uint64_t>(free_bytes - kHeadroom) : 0U;
-         }
-     }
+-        constexpr std::uint64_t kHeadroom = 1ULL << 30;
++        static const std::uint64_t kHeadroom = []() -> std::uint64_t {
++            const char* text = std::getenv("INFERNIX_VISION_HEADROOM_MIB");
++            if (!text || !*text) return 1ULL << 30;
++            char* end = nullptr;
++            const auto mib = std::strtoull(text, &end, 10);
++            if (*end || mib > 65536) return 1ULL << 30;
++            return mib << 20;
++        }();
+         std::uint64_t reachable           = 0U;
+         if (vram_ != nullptr) {
+             try {
 diff --git a/src/ops/CMakeLists.txt b/src/ops/CMakeLists.txt
 index ef8e696..d40195e 100644
 --- a/src/ops/CMakeLists.txt
@@ -691,7 +694,7 @@ index ef8e696..d40195e 100644
  if(INFERNIX_CUDA_LINEINFO)
    set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/launcher/kernel_images.cu"
 diff --git a/src/runtime/engine/qwen4_exp_instance.cpp b/src/runtime/engine/qwen4_exp_instance.cpp
-index c0e9948..6eeb4d0 100644
+index 7078e04..2d7369c 100644
 --- a/src/runtime/engine/qwen4_exp_instance.cpp
 +++ b/src/runtime/engine/qwen4_exp_instance.cpp
 @@ -1,3 +1,4 @@
@@ -699,7 +702,7 @@ index c0e9948..6eeb4d0 100644
  #include "runtime/engine/qwen4_exp_instance.h"
  
  #include "artifact/reader.h"
-@@ -152,7 +153,9 @@ Qwen4ExpInstance::Qwen4ExpInstance(std::unique_ptr<models::qwen4_exp::Model> sou
+@@ -168,7 +169,9 @@ Qwen4ExpInstance::Qwen4ExpInstance(std::unique_ptr<models::qwen4_exp::Model> sou
                                                 .vision_max_merged_tokens = options.vision_max_merged_tokens,
                                                 .ngram_sources_enabled    = options.speculative.ngram_draft_tokens != 0,
                                                 .thinking_budget_message  = options.thinking_budget_message})),
@@ -710,7 +713,7 @@ index c0e9948..6eeb4d0 100644
  
  Qwen4ExpInstance::~Qwen4ExpInstance() = default;
  
-@@ -177,10 +180,23 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
+@@ -193,10 +196,23 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
              device_experts = false;
              report(options, DiagnosticLevel::Info,
                     "INFERNIX_EXPERTS_ON_GPU=0: using the pinned-host expert path");

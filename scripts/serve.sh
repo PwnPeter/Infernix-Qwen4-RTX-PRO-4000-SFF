@@ -41,6 +41,7 @@ case ${1:-} in
             --tmpfs=/tmp:rw,nosuid,nodev,size=128m,mode=1777
             --env=HOME=/tmp --env=CUDA_CACHE_PATH=/tmp/cuda-cache
             --env=INFERNIX_EXPERTS_ON_GPU=1 --env=INFERNIX_VISION_HEADROOM_MIB=64
+            --env=INFERNIX_TMP_NO_UNIVER_TREES=1
             --env=INFERNIX_DRAFT_EXPERT_PRUNE=0 --env=INFERNIX_SSD_ONLY_WEIGHTS=1)
         mount_opts=ro,Z
         if [[ $label_disabled == 1 ]]; then
@@ -73,7 +74,7 @@ case ${1:-} in
         args+=("$image" /weights/model.infernix
             --ngram-volume /weights/ple.ngram --ngram-residency volume --ngram-cache-mib 0
             --max-context "$context" --max-concurrency 2 --kv-capacity "$context" --kv-dtype nvfp4
-            --prefill-chunk 512 --vram-headroom-mib 0 --expert-state off --no-thinking
+            --prefill-chunk 1536 --vram-headroom-mib 0 --expert-state off --no-thinking
             --ngram-draft-tokens 0 --host 127.0.0.1 --port 8080 --model-id qwen4-35b-a3b
             --expert-a4-activations --media-cache-mib 0 --vision
             --spec dflash2 --draft-tokens auto --lm-head-draft --draft-model /weights/draft.infernix)

@@ -13,13 +13,14 @@ FastQ-RHT16 NVFP4 with DFlash2 and vision on one **24 GB NVIDIA RTX PRO 4000 Bla
 | Weights | FastQ-RHT16 NVFP4, DFlash2 draft and PLE sidecar |
 | Context | **163,840 tokens shared across 2 request lanes**, NVFP4 KV |
 | Storage | **43.86 GB** (40.85 GiB) for the three artifacts, including the 20.48 GB SSD-backed PLE table |
-| Smoke test | Text, two-shape vision and continued chat with 4,056 cached tokens. **23,348 MiB** resident VRAM. |
+| Prefill | **1,536 tokens per chunk** |
+| Checks | Two-image recognition, one tool call, 4,056 tokens reused in a continued chat, 3/3 markers retrieved in 38,966 input tokens |
 
 The 163,840-token pool is the combined KV budget for both requests. Display or background GPU use may require a smaller context.
 
 ## Quick start
 
-**Requirements** · Linux x86-64, rootless Podman with `crun`, an NVIDIA driver compatible with CUDA 13.3 and a working NVIDIA Container Toolkit CDI device. Check the device with `nvidia-ctk cdi list`. Setup also uses Git, Bash, GNU coreutils, `tar`, Python 3, the Hugging Face CLI (`hf`) and network access. The build uses pinned CUDA 13.3.1 images on Ubuntu 24.04.
+**Requirements** · Linux x86-64, rootless Podman with `crun`, an NVIDIA driver compatible with CUDA 13.3 and a working NVIDIA Container Toolkit CDI device. Check the device with `nvidia-ctk cdi list`. Setup also uses Git, Bash, GNU coreutils, `tar`, Python 3, the Hugging Face CLI (`hf`) and network access. The build uses pinned CUDA 13.3.1 images on Ubuntu 24.04. Package installation needs network access. The compile step runs offline.
 
 **1. Build the image and fetch the weights**
 
@@ -48,28 +49,37 @@ JSON
 
 ## Benchmark at 60 W
 
-| Workload | Median throughput |
-| --- | ---: |
-| Prefill · 4,025 input tokens | **3,349.54 tok/s** |
-| Prose decode · 384 generated tokens | **131.75 tok/s** |
-| Code decode · 384 generated tokens | **232.34 tok/s** |
+On this card, 1,536-token prefill chunks with automatic DFlash2 lengths and the optional `UniverTrees` path disabled raised prefill throughput by **55%**. Each of the three paired runs improved by 51–55%. The 2,048-token configuration failed the memory check with the same context and vision settings.
 
-These rates come from server metrics on one card, using serial requests in a **131,072-token shared NVFP4 KV pool** with two lanes configured and prefix reuse disabled. The serving smoke test above used the same engine, weights and draft with a larger pool.
+The generation gains varied. Two of three paired code results were within 1% of the previous recipe. Two-client throughput rose in two runs and fell by 1.2% in the third. We retained the original DFlash2 checkpoint after a short comparison with [IncoAI](https://huggingface.co/agostino-code/Qwen4-35B-A3B-DFlash2-IncoAI-Infernix). A fixed seven-token proposal window with adaptive downshift was slower on these prompts.
 
-Three matched rounds followed AB, BA, AB, with two prose and two code prompts per arm per round. The table shows medians of the per-round medians. Decoded outputs and draft counts matched between arms. One round had unusually low reference throughput. The median paired difference stayed within 0.23% for all three metrics, so the results do not establish a speedup over the reference. [Sanitized measurements](benchmarks/rtx-pro-4000-sff-60w.json)
+**Check the output budget.** In a separate 24-question technical quiz with a 768-token answer cap, the previous recipe scored 22/24 with one truncated answer. The candidate scored 19/24 with four truncations. Both answered 3/5 correctly when we replayed the five questions missed by either version with a 2,048-token cap. Two candidate answers still ran out of space. The quiz is a small diagnostic and does not establish equal quality.
 
-To repeat the sample, start on a free GPU at the same power limit:
+| Workload · tokens/s | `89497340` · 512 | `c6065921` · 1,536 | Change |
+| --- | ---: | ---: | ---: |
+| Prefill · 4,025 input tokens | 3,119.6 | **4,838.4** | +55.1% |
+| Prose · 384 output tokens | 121.8 | **125.6** | +3.1% |
+| Code · 384 output tokens | 224.4 | **231.9** | +3.3% |
+| Two concurrent requests · aggregate¹ | 151.8 | **169.8** | +11.9% |
+
+The two columns use the same FastQ weights, NVFP4 KV, shared 163,840-token budget, two lanes, 4,096 MiB host prefix tier and SSD-backed PLE. Both use a 60 W power limit. Peak sampled GPU memory in the candidate throughput runs was **23,630 MiB**.
+
+Each column summarizes three runs. Each run starts with a warm-up and a prefill probe, then generates 384 tokens on each of two prose and two code prompts. The first three rows use engine counters and the median of the three run medians. Prompts use greedy sampling, reasoning disabled and zero cached input tokens. Generated text can vary even at temperature zero. Small changes in decode speed may reflect the output or thermals.
+
+¹ The last row measures both clients together. Two local HTTP requests start together with the last two prompts in `measure.py` and 256 output tokens each. The rate is 512 divided by elapsed wall time, including prefill. The default benchmark covers the first three rows. Add `--two-clients` to run the same pair through Podman. Its wall time includes two extra `podman exec` invocations, so the rate can be lower than direct HTTP.
+
+[Per-prompt measurements and hashes](benchmarks/rtx-pro-4000-sff-60w-refresh.json) · [Earlier 131,072-token run](benchmarks/rtx-pro-4000-sff-60w.json)
+
+To repeat the serial benchmark on a free GPU at the same power limit, use a fresh server for each round and reverse the prompts in round two.
 
 ```bash
-INFERNIX_CONTEXT=131072 INFERNIX_HOST_CONTEXT_MIB=0 INFERNIX_MEMORY_MIB=1536 \
-  ./scripts/serve.sh start
+./scripts/serve.sh start
 # Wait for ./scripts/serve.sh health to succeed.
-python3 benchmarks/measure.py
-python3 benchmarks/measure.py --reverse
+python3 benchmarks/measure.py  # Add --reverse for round two.
 ./scripts/serve.sh stop
 ```
 
-The benchmark leaves GPU power settings and services as they are. It reports engine counters independently of the `podman exec` wrapper. For comparisons, alternate the order of the images and hold the power cap, context and prompts fixed. Measuring concurrent throughput requires a separate two-request test.
+The benchmark reads server counters independently of the `podman exec` wrapper and leaves the GPU power setting unchanged.
 
 ## Runtime isolation
 
@@ -80,7 +90,7 @@ The benchmark leaves GPU power settings and services as they are. It reports eng
 
 ## Upstream and license
 
-- **Engine.** The recipe pins [Infernix `89497340`](https://github.com/eugene-kamenev/Infernix-dgx-spark-gb10/commit/89497340add53dce3b7a9300bfdbf5a8f3453efb). The [SM120 patch](patches/sm120-ssd.patch) targets `120a-real`, splits CUDA device-link operator groups, adds bounded `O_DIRECT` reads for the artifact and PLE volume, and carries the tested vision memory and native Qwen chat-template changes. The build checks for an SM120a cubin. Base CUDA images are digest-pinned. A clean local binary digest can differ with the build environment.
+- **Engine.** The recipe pins [Infernix `c6065921`](https://github.com/eugene-kamenev/Infernix-dgx-spark-gb10/commit/c6065921b6b1e824bd0ff71050474a47e7ca78da). The [SM120 patch](patches/sm120-ssd.patch) targets `120a-real`, splits CUDA device-link operator groups, adds bounded `O_DIRECT` reads for the artifact and PLE volume, and carries the tested vision memory and native Qwen chat-template changes. The build checks for an SM120a cubin. Base CUDA images are digest-pinned. A clean local binary digest can differ with the build environment.
 - **Updates.** The [weekly workflow](.github/workflows/check-upstream.yml) and `./scripts/check-upstream.sh` compare public metadata and report revision drift. To repin, update the [pins](scripts/pins.sh), regenerate or rebase the patch as needed, and update artifact hashes and sizes when they change. Verify the patch with `build.sh --check`, rebuild and repeat text, vision, continued-chat and matched throughput tests on the target GPU before replacing a qualified recipe.
-- **Model.** [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) reaches this recipe through [RadixArk NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) and the [pinned FastQ conversion and PLE sidecar](https://huggingface.co/eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix/tree/a13ef5e6f277a2413a31fe0dd1f437895013036b). The [pinned DFlash2 conversion](https://huggingface.co/eugene-kamenev/Qwen4-35B-A3B-Dflash2-Infernix/tree/6fe4a264fa12f3bf4a6a27c91290e50144fc0ca5) credits the upstream drafter.
+- **Model.** [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) reaches this recipe through [RadixArk NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) and the [pinned FastQ conversion and PLE sidecar](https://huggingface.co/eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix/tree/a3907a25a16b38ba82c20ee1e9513c54e7789285). The [pinned DFlash2 conversion](https://huggingface.co/eugene-kamenev/Qwen4-35B-A3B-Dflash2-Infernix/tree/6fe4a264fa12f3bf4a6a27c91290e50144fc0ca5) credits the upstream drafter.
 - **License.** The patch and wrappers use [Apache 2.0](LICENSE). Infernix and its GB10 port are upstream work. This repository distributes scripts, the compatibility patch and measurements. Setup fetches weights and CUDA under their upstream terms.
