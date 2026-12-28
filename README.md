@@ -14,11 +14,19 @@ Based on [**Wallawalla47/Infernix**](https://github.com/Wallawalla47/Infernix) (
 
 ## Hardware & Qualification Constraints
 
+> **Important Benchmark Envelope Disclosure (Power & Clock Cap):**
+> Every benchmark in this repository was measured under a **quiet/cool balanced thermal profile** with **both TDP and graphics frequency deliberately capped below stock**:
+> - **Power limit capped at `60 W`** vs `70 W` stock SFF TDP (`-14.3%`, `nvidia-smi --power-limit=60`)
+> - **Graphics clock capped at `180–2,100 MHz`** vs `3,090 MHz` stock max boost (`-32.0%`, `nvidia-smi --lock-gpu-clocks=180,2100 --mode=1`)
+>
+> On an uncapped stock `70 W / 3,090 MHz` RTX PRO 4000 Blackwell SFF, compute-bound prefill (`PP`) and dense/MoE GEMMs will achieve even higher throughput.
+
 Every benchmark below was measured live on real silicon under strict, production-identical constraints:
 
 | Parameter | Value |
 |---|---|
-| **GPU** | NVIDIA RTX PRO 4000 Blackwell SFF (`SM 12.0a`, `24,467 MiB` GDDR7 ECC, **`60 W` TDP**) |
+| **GPU** | NVIDIA RTX PRO 4000 Blackwell SFF (`SM 12.0a`, `24,467 MiB` GDDR7 ECC) |
+| **Power & Clock Envelope** | **`60 W` TDP cap** (stock `70 W`) · **`180–2,100 MHz` graphics clock cap** (stock max boost `3,090 MHz`, `-32.0%`) · `9,001 MHz` memory clock |
 | **Toolchain** | CUDA `13.3.1` (`NVCC 13.3.73`), native `sm_120a` (`74` cubins, `0` PTX, `0` new stack/local spills) |
 | **Container Isolation** | Rootless Podman, **stock seccomp** (`Seccomp: 2`), `--read-only`, `--network=none`, `--cap-drop=ALL`, `7,168 MiB` RAM limit |
 | **Artifacts (exact pinned)** | `Qwen4-35B-A3B-NVFP4-FastQ-RHT16` (`22.83 GB`) + SSD-backed PLE n-gram table (`20.48 GB`, `O_DIRECT`) + `DFlash2` drafter (`549.5 MB`), `INFERNIX_DRAFT_EXPERT_PRUNE=0` |
