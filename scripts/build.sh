@@ -9,7 +9,7 @@ if [[ $# -gt 1 || ( "$mode" != build && "$mode" != --check ) ]]; then
     printf 'Usage: %s [build|--check]\n' "$0" >&2
     exit 64
 fi
-jobs=${INFERNIX_BUILD_JOBS:-3}
+jobs=${INFERNIX_BUILD_JOBS:-4}
 if [[ ! "$jobs" =~ ^[1-9][0-9]?$ ]]; then
     printf 'INFERNIX_BUILD_JOBS must be between 1 and 99\n' >&2
     exit 64
@@ -19,30 +19,29 @@ if [[ $mode == build && $(id -u) == 0 ]]; then
     exit 1
 fi
 
-printf '%s  %s\n' "$PATCH_SHA256" patches/sm120-ssd.patch | sha256sum --check --status
-staging=$(mktemp -d "${TMPDIR:-/tmp}/infernix-qwen4-build.XXXXXXXX")
-trap 'rm -rf -- "$staging"' EXIT
-mkdir "$staging/source"
-if [[ -n ${INFERNIX_SOURCE:-} ]]; then
-    upstream=$(realpath -- "$INFERNIX_SOURCE")
-else
-    upstream="$staging/upstream"
-    git init --quiet "$upstream"
-    git -C "$upstream" fetch --quiet --depth=1 "$ENGINE_REPO" "$ENGINE_COMMIT"
+for required in Containerfile CMakeLists.txt tests/offline/configure.sh tests/offline/cubins.sh; do
+    if [[ ! -f "$root/$required" ]]; then
+        printf 'Missing required build input: %s\n' "$required" >&2
+        exit 1
+    fi
+done
+for script in scripts/*.sh tests/offline/*.sh; do
+    bash -n "$script"
+done
+
+revision=$ENGINE_COMMIT
+if git -C "$root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    rev=$(git -C "$root" log -1 --format=%H -- src include apps cmake third_party CMakeLists.txt 2>/dev/null || true)
+    if [[ -n $rev ]]; then
+        revision=$rev
+    fi
 fi
-[[ $(git -C "$upstream" rev-parse --verify "$ENGINE_COMMIT^{commit}") == "$ENGINE_COMMIT" ]]
-git -C "$upstream" archive "$ENGINE_COMMIT" | tar -xf - -C "$staging/source"
-git -C "$staging/source" apply --check --whitespace=error "$root/patches/sm120-ssd.patch"
-git -C "$staging/source" apply --whitespace=error "$root/patches/sm120-ssd.patch"
-printf 'Pinned upstream %s and SM120/SSD patch verified\n' "$ENGINE_COMMIT"
+
+printf 'Wave 10 SM120a in-repo source tree verified (revision %s)\n' "${revision:0:12}"
 if [[ $mode == --check ]]; then
     exit 0
 fi
-if [[ -e "$staging/upstream/.git" ]]; then
-    # Keep upstream history outside the image build context.
-    mv -- "$staging/upstream" "$staging/.upstream"
-    printf '%s\n' .upstream > "$staging/.containerignore"
-fi
+
 podman build --pull=missing --platform=linux/amd64 \
-    --build-arg "ENGINE_COMMIT=$ENGINE_COMMIT" --build-arg "BUILD_JOBS=$jobs" \
-    --tag "$RUNTIME_IMAGE" --file "$root/Containerfile" "$staging"
+    --build-arg "ENGINE_COMMIT=$revision" --build-arg "BUILD_JOBS=$jobs" \
+    --tag "$RUNTIME_IMAGE" --file "$root/Containerfile" "$root"

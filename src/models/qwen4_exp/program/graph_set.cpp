@@ -1,0 +1,247 @@
+// Qwen3.8-Flash-Next's CUDA graph set captured at the end of startup (candidates §23 NU-04, design §19.3.37). At
+// its first use (ProgramImpl::replay, §19.3.34) a round's graph would put a 13-14 ms cudaGraphInstantiate on the
+// request path of every new batch size, width and draft length. Measured (2026-10-27, ABBA 6 pairs, first request
+// in a fresh process): Dense8 MTP one request decode +5.1 % (6 of 6), four requests flat, IQ3_S DFlash2 +1.8 %
+// (4 of 6); startup +2.4 s (17-53 graphs), 44-76 MiB of device memory. Here every graph a round may replay is captured
+// from the same body functions the rounds call (decode_graph_body, verify_graph_body, commit_body,
+// mtp_catch_body, run_mtp_draft_steps, the DFlash2 proposal and context calls), instantiated and uploaded, and
+// nothing runs: a graph reads its inputs (the io, the slots and rows, the commit counts, the drafter's io) by
+// address when it is launched, so no lane, request or KV state is staged for it, and the first round of a shape
+// launches the same executable a first-use capture would have made.
+
+#include "models/qwen4_exp/program/graph_set.h"
+#include "models/qwen4_exp/program/program_impl.h"
+
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <span>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace infernix::models::qwen4_exp {
+
+namespace testing {
+namespace {
+std::atomic<int> startup_capture_override{-1}; // -1: the switch decides
+} // namespace
+
+void set_startup_capture(std::optional<bool> capture) noexcept {
+    startup_capture_override.store(capture ? (*capture ? 1 : 0) : -1);
+}
+
+std::optional<bool> startup_capture() noexcept {
+    const int value = startup_capture_override.load();
+    if (value < 0) { return std::nullopt; }
+    return value == 1;
+}
+} // namespace testing
+
+namespace detail {
+
+std::string ProgramImpl::graph_label(const DecodeGraph& graph) const {
+    // Each family's slots and its second index's stride: batch x width (decode 1), batch x draft steps.
+    struct Family {
+        const char* name;
+        std::span<const DecodeGraph> slots;
+        std::int32_t stride;
+    };
+    const Family families[] = {
+        {"decode", graphs_, 1},
+        {"screened decode", screened_graphs_, 1},
+        {"verify", verify_graphs_, max_width_},
+        {"DFlash2 greedy accept", accept_graphs_, max_width_},
+        {"DFlash2 sparse accept", sampled_accept_graphs_, max_width_},
+        {"verify tail", verify_tail_graphs_, max_width_},
+        {"screened verify", screened_verify_graphs_, max_width_},
+        {"screened verify tail", screened_verify_tail_graphs_, max_width_},
+        {"tree verify", tree_verify_graphs_, max_width_},
+        {"tree verify tail", tree_verify_tail_graphs_, max_width_},
+        {"screened tree verify", screened_tree_verify_graphs_, max_width_},
+        {"screened tree verify tail", screened_tree_verify_tail_graphs_, max_width_},
+        {"commit", commit_graphs_, max_width_},
+        {"MTP draft", mtp_draft_graphs_, mtp_k_},
+        {"sampled MTP draft", mtp_sampled_graphs_, mtp_k_},
+        {"gated MTP draft", mtp_gated_graphs_, mtp_k_},
+        {"gated sampled MTP draft", mtp_sampled_gated_graphs_, mtp_k_},
+        {"MTP catch-up", mtp_catch_graphs_, max_width_},
+        {"DFlash2 chain (width, second)", chain_graphs_, 9},
+        {"DFlash2 packed greedy", packed_greedy_, max_width_},
+        {"DFlash2 packed commit", packed_commits_, 9},
+        {"DFlash2 proposal", dflash_propose_graphs_, 1},
+        {"DFlash2 context", dflash_context_graphs_, max_width_},
+    };
+    for (const Family& family : families) {
+        const std::ptrdiff_t at = runtime::expert_offload::route_trace_index(family.slots, &graph);
+        if (at < 0 || family.stride <= 0) { continue; }
+        const auto stride = static_cast<std::ptrdiff_t>(family.stride);
+        return std::string(family.name) + " " + std::to_string(at / stride + 1) + "x" + std::to_string(at % stride + 1);
+    }
+    return "(unknown slot)";
+}
+
+void ProgramImpl::capture_graph_set() {
+    if (!testing::startup_capture().value_or(true)) { return; }
+    // The lossless route runs its rounds eagerly (and takes no speculation); a scoring Program runs no rounds.
+    if (c_.lossless || options_.causal_scoring) { return; }
+    const auto began = std::chrono::steady_clock::now();
+    device_.synchronize();
+    // The budget source's free memory: past the OS budget (--vram-past-budget) cudaMemGetInfo stops at the budget
+    // and read 0 MiB for 116 MiB of executables.
+    const auto free_now = [&] { return static_cast<std::size_t>(vram_->query().device_free); };
+    const std::size_t free_before = free_now();
+
+    const std::int32_t lanes = plan_.lanes;
+    // The rounds that verify, by rows, with their widest verification (decode()): one row up to max_width_
+    // (its drafts, or a longer n-gram copy); with pair speculation and a neural drafter two rows, at one shared
+    // draft length of at most kPairMaxDrafts (n-gram copies included). Every other round decodes plain.
+    std::vector<std::pair<std::int32_t, std::int32_t>> verified;
+    if (max_width_ > 1) {
+        verified.emplace_back(1, max_width_);
+        if (options_.pair_speculation) {
+            for (std::int32_t rows = 2; rows <= lanes; ++rows) {
+                const std::int32_t ngram_max =
+                    options_.ngram_draft_tokens > 0
+                        ? std::min<std::int32_t>(static_cast<std::int32_t>(options_.ngram_draft_tokens),
+                                                 rows == 2 ? kPairNgramMaxDrafts
+                                                           : (kMultiRowDrafts > 0.5
+                                                                  ? std::min(kMultiRowNgramMaxDrafts, 64 / rows - 1)
+                                                                  : 0))
+                        : 0;
+                if (rows == 2 ? (mtp_ || dflash2_) : (dflash2_ && rows <= dflash2_rows_)) {
+                    const std::int32_t neural_width =
+                        1 + (dflash2_ ? dflash2_batch_max_drafts(rows, kDFlashPairMaxDrafts,
+                                                                 kMultiRowMaxDrafts, neural_k())
+                                      : std::min(kPairMaxDrafts, neural_k()));
+                    const std::int32_t width = std::max(neural_width, 1 + ngram_max);
+                    if (width > 1) { verified.emplace_back(rows, width); }
+                } else if (mtp_ && rows >= 3 && kMultiRowDrafts > 0.5) {
+                    const std::int32_t multi_width = std::max(1 + std::min(kMultiRowMaxDrafts, neural_k()), 1 + ngram_max);
+                    if (multi_width > 1) { verified.emplace_back(rows, multi_width); }
+                } else if (ngram_max > 0) {
+                    verified.emplace_back(rows, 1 + ngram_max);
+                }
+            }
+        }
+    }
+
+    const DecodeGraph* current = nullptr;
+    const auto take = [&](DecodeGraph& graph, const std::function<void()>& body) {
+        current = &graph;
+        replay(graph, body);
+    };
+    graph_set_.capturing = true;
+    try {
+        const DecodeL2PersistGuard l2_guard(*this);
+        // Plain rounds: every batch size (a screened round's columns at most the screened head's), and with a
+        // drafter their one-column catch-up (commit(): MTP's, else DFlash2's).
+        for (std::int32_t batch = 1; batch <= lanes; ++batch) {
+            take(decode_graph(batch, false), [&] { decode_graph_body(batch, false); });
+            if (screened_head_ && batch <= ops::kScreenedHeadMaxColumns) {
+                take(decode_graph(batch, true), [&] { decode_graph_body(batch, true); });
+            }
+            if (mtp_) {
+                take(mtp_catch_graph(batch, 1), [&] { mtp_catch_body(batch, 1); });
+            } else if (dflash2_) {
+                take(dflash_context_graphs_[static_cast<std::size_t>(batch - 1) * max_width_],
+                     [&] { drafter_->materialize(dflash2_context_call(batch, 1)); });
+            }
+        }
+        // Verification rounds and their commits (commit_verified): the forward, the commit graph, the MTP
+        // catch-up, and with both drafters bound DFlash2's context outside the commit graph.
+        const bool split_verify = verify_split_layer() > 0;
+        const auto take_verify  = [&](std::int32_t batch, std::int32_t W, bool screened, bool tree) {
+            if (!split_verify) {
+                take(verify_graph(batch, W, screened, tree),
+                     [&] { verify_graph_body(batch, W, screened, tree, ForwardPart::Full); });
+                return;
+            }
+            take(verify_graph(batch, W, screened, tree),
+                 [&] { verify_graph_body(batch, W, screened, tree, ForwardPart::Head); });
+            take(verify_tail_graph(batch, W, screened, tree),
+                 [&] { verify_graph_body(batch, W, screened, tree, ForwardPart::Tail); });
+        };
+        for (const auto& shape : verified) {
+            const std::int32_t batch = shape.first, widest = bucket_verify_width(shape.second, max_width_);
+            for (std::int32_t W = 2; W <= widest; ++W) {
+                if (W != bucket_verify_width(W, max_width_)) { continue; }
+                take_verify(batch, W, false, false);
+                if (chain_enabled() && batch <= 2 && W <= dflash_k_ + 1) {
+                    for (int second = batch - 1; second <= (batch == 1 ? 0 : W); ++second) {
+                        const VerifyShape shape{W, second};
+                        take(chain_graphs_[shape.index()], [&] { chain_body(shape); });
+                        if (shape.packed()) {
+                            take(packed_commit(W, second), [&] { commit_body(2, W, {}, second); });
+                        }
+                    }
+                    if (batch == 2) {
+                        take(packed_greedy_[W - 1], [&] { dflash2_accept_body(2, W, false, true); });
+                    }
+                }
+                if (graph_accept_shape(batch, W)) {
+                    take(accept_graph(batch, W, false), [&] { dflash2_accept_body(batch, W, false); });
+                    if (sampled_dflash_drafts_) {
+                        take(accept_graph(batch, W, true), [&] { dflash2_accept_body(batch, W, true); });
+                    }
+                }
+                if (screened_head_ && batch * W <= ops::kScreenedHeadMaxColumns) {
+                    take_verify(batch, W, true, false);
+                }
+                if (options_.univer_trees && batch <= 2 && W >= 3 && W <= ops::kSpeculativeTreeMaxNodes) {
+                    take_verify(batch, W, false, true);
+                    if (screened_head_ && batch * W <= ops::kScreenedHeadMaxColumns) {
+                        take_verify(batch, W, true, true);
+                    }
+                }
+                take(commit_graph(batch, W), [&] { commit_body(batch, W); });
+                if (mtp_ && dflash2_) {
+                    take(dflash_context_graphs_[static_cast<std::size_t>(batch - 1) * max_width_ + (W - 1)],
+                         [&] { drafter_->materialize(dflash2_context_call(batch, W)); });
+                }
+            }
+        }
+        // The drafters: MTP's draft steps per verifying row count and length (a one-row argmax round's gated
+        // chain, a sampled round's own graph), or DFlash2's proposal per verifying row count.
+        for (const auto& shape : verified) {
+            const std::int32_t batch = shape.first;
+            if (mtp_) {
+                const std::int32_t longest =
+                    batch == 1 ? mtp_k_ : std::min(batch == 2 ? kPairMaxDrafts : kMultiRowMaxDrafts, mtp_k_);
+                for (std::int32_t steps = 1; steps <= longest; ++steps) {
+                    for (const bool sampled : {false, true}) {
+                        if (sampled && !sampled_drafts_) { continue; }
+                        current = &mtp_draft_graph(batch, steps, sampled);
+                        run_mtp_draft_steps(batch, steps, sampled);
+                    }
+                }
+            } else if (dflash2_) {
+                if (dflash2_should_capture_proposal(batch, dflash2_rows_, kDFlashPairMaxDrafts,
+                                                    kMultiRowMaxDrafts, neural_k())) {
+                    take(dflash_propose_graphs_[static_cast<std::size_t>(batch - 1)],
+                         [&] { dflash2_proposal_body(batch); });
+                }
+            }
+        }
+        device_.synchronize(); // the uploads
+    } catch (...) {
+        graph_set_.capturing = false;
+        diagnostic("the startup capture of CUDA graph " + (current != nullptr ? graph_label(*current) : std::string("(none)")) +
+                       " failed",
+                   DiagnosticLevel::Error);
+        throw;
+    }
+    graph_set_.capturing  = false;
+    graph_set_.at_startup = true;
+    const std::size_t free_after = free_now();
+    graph_set_.bytes = static_cast<std::int64_t>(free_before) - static_cast<std::int64_t>(free_after);
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+    char line[256];
+    std::snprintf(line, sizeof(line),
+                  "CUDA graphs: captured %u at startup in %.2f s, %.0f MiB of device memory",
+                  graph_set_.captured, seconds, static_cast<double>(graph_set_.bytes) / (1 << 20));
+    diagnostic(line, DiagnosticLevel::Debug);
+}
+
+} // namespace detail
+} // namespace infernix::models::qwen4_exp

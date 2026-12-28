@@ -1,0 +1,219 @@
+#pragma once
+
+#include "models/qwen3_5/frontend/tokenizer.h"
+#include "text/jinja.h"
+
+#include "models/qwen3_5/frontend/prepared_prompt.h"
+#include <infernix/types.h>
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace infernix::models::qwen3_5::frontend {
+
+// Qwen's reasoning close: the model's `</think>` token, then the fixed separator before the answer.
+// The canonical serialization adds the line break the model writes before the close.
+inline constexpr std::string_view kReasoningCloseMarker                 = "</think>";
+inline constexpr std::string_view kReasoningCloseSeparator              = "\n\n";
+inline constexpr std::string_view kCanonicalReasoningCloseSerialization = "\n</think>\n\n";
+static_assert(kCanonicalReasoningCloseSerialization.substr(1, kReasoningCloseMarker.size()) ==
+                  kReasoningCloseMarker &&
+              kCanonicalReasoningCloseSerialization.ends_with(kReasoningCloseSeparator));
+
+inline constexpr std::string_view kReasoningOpenMarker = "<think>";
+inline constexpr std::size_t kMaxReasoningSeparator = 8;
+
+// Backported from upstream58d443e61: template-owned reasoning framing.
+struct ReasoningFormat {
+    std::string open  = "<think>\n";
+    std::string close = "\n</think>\n\n";
+
+    // The format these bytes spell, or none when they are not one.
+    [[nodiscard]] static std::optional<ReasoningFormat> read(std::string_view open, std::string_view close) {
+        const auto white = [](std::string_view bytes) {
+            return std::all_of(bytes.begin(), bytes.end(),
+                               [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; });
+        };
+        if (open != kReasoningOpenMarker && open != std::string(kReasoningOpenMarker) + "\n") return std::nullopt;
+        const std::size_t at = close.find(kReasoningCloseMarker);
+        if (at == std::string_view::npos || at > 1 || (at == 1 && close[0] != '\n')) return std::nullopt;
+        const std::string_view after = close.substr(at + kReasoningCloseMarker.size());
+        if (after.size() > kMaxReasoningSeparator || !white(after)) return std::nullopt;
+        return ReasoningFormat{.open = std::string(open), .close = std::string(close)};
+    }
+
+    // The close's bytes after the close token: the separator the answer starts after.
+    [[nodiscard]] std::string_view separator() const noexcept {
+        const std::string_view all(close);
+        const std::size_t at = all.find(kReasoningCloseMarker);
+        return at == std::string_view::npos ? std::string_view() : all.substr(at + kReasoningCloseMarker.size());
+    }
+    // Whether the close begins with the line break the reasoning ends on.
+    [[nodiscard]] bool line_break() const noexcept { return close.starts_with('\n'); }
+
+    bool operator==(const ReasoningFormat&) const = default;
+};
+
+struct ToolCall {
+    std::string id;
+    std::string name;
+    std::string arguments_json;
+};
+
+enum class ChatPartKind {
+    Text,
+    Image,
+    Video,
+};
+
+enum class Modality : std::uint8_t {
+    Image = 1,
+    Video = 2,
+};
+
+struct MediaPlaceholderByteSpec {
+    text::ByteSpan bytes;
+    Modality modality      = Modality::Image;
+    std::size_t item_index = 0;
+};
+
+struct MediaTokenRunByteSpec {
+    text::ByteSpan bytes;
+    Modality modality       = Modality::Image;
+    std::size_t item_index  = 0;
+    std::size_t frame_index = 0;
+};
+
+struct MediaData {
+    std::vector<std::uint8_t> bytes;
+    std::string media_type;
+    std::string source_name;
+    ImageResizePolicy image_resize_policy = ImageResizePolicy::Downsize;
+};
+
+struct ChatPart {
+    ChatPartKind kind = ChatPartKind::Text;
+    std::string text;
+    MediaData media;
+
+    static ChatPart text_part(std::string value) {
+        ChatPart part;
+        part.text = std::move(value);
+        return part;
+    }
+
+    static ChatPart image(MediaData value) {
+        ChatPart part;
+        part.kind  = ChatPartKind::Image;
+        part.media = std::move(value);
+        return part;
+    }
+
+    static ChatPart video(MediaData value) {
+        ChatPart part;
+        part.kind  = ChatPartKind::Video;
+        part.media = std::move(value);
+        return part;
+    }
+};
+
+struct ChatMessage {
+    ChatRole role = ChatRole::User;
+    std::vector<ChatPart> parts;
+    std::string reasoning_content;
+    std::vector<ToolCall> tool_calls;
+    std::string tool_call_id;
+
+    [[nodiscard]] bool has_media() const noexcept;
+};
+
+struct ChatRenderOptions {
+    PromptContinuationMode continuation = PromptContinuationMode::NewAssistantTurn;
+    // Internal renderer control used by frontend qualification. Product PromptInput always
+    // selects either a new assistant turn or continuation of the final assistant.
+    bool add_generation_prompt = true;
+    std::optional<bool> enable_thinking;
+    std::optional<ReasoningEffort> reasoning_effort;
+    std::optional<bool> preserve_thinking;
+    std::string chat_template_kwargs_json;
+    bool add_vision_id = false;
+    std::vector<std::string> tool_jsons;
+    std::vector<PromptCacheMarker> cache_markers;
+};
+
+struct RewriteCheckpointByteSpec {
+    RewriteCheckpointKind kind = RewriteCheckpointKind::TurnClosure;
+    std::size_t offset         = 0;
+    // A proven earlier content boundary may share the input recovery state with Shared.
+    // offset remains the typed rewrite boundary in the serialized conversation.
+    std::size_t recovery_offset = 0;
+};
+
+struct RenderedChat {
+    std::string text;
+    std::string continuation_content;
+    std::vector<text::ByteSpan> literal_spans;
+    bool starts_in_reasoning = false;
+    std::vector<MediaPlaceholderByteSpec> media_placeholders;
+    std::vector<MediaTokenRunByteSpec> media_token_runs;
+    std::optional<RewriteCheckpointByteSpec> rewrite_checkpoint;
+    std::vector<std::size_t> rewrite_execution_boundaries;
+    // Index n is the exact byte frontier after serializing the first n input messages. A missing
+    // value means the template has no independent boundary there (for example, before a leading
+    // instruction message folded into the system preamble).
+    std::vector<std::optional<std::size_t>> message_boundaries;
+    // One rendered byte boundary per requested cache marker.
+    std::vector<std::optional<std::size_t>> cache_boundaries;
+};
+
+class CompiledChatTemplate {
+public:
+    [[nodiscard]] static CompiledChatTemplate
+    resolve(std::string_view source, std::string source_name = "chat_template.jinja",
+            nlohmann::ordered_json special_tokens = nlohmann::ordered_json::object());
+    [[nodiscard]] RenderedChat render(const std::vector<ChatMessage>& messages,
+                                      ChatRenderOptions options         = {},
+                                      const PreparationControl& control = {}) const;
+    // Which conversation positions this template renders instruction roles in, measured by
+    // rendering each position once while the template loads. A front-end lowers an unsupported turn
+    // to a role the template does render instead of failing the request, so an agent client that
+    // appends a mid-conversation system entry, or carries a leading developer turn, is served
+    // rather than rejected. A template that renders no System turn anywhere keeps its own rule:
+    // see ChatTemplateRoleSupport in the public types.
+    [[nodiscard]] ChatTemplateRoleSupport role_support() const noexcept { return role_support_; }
+
+    [[nodiscard]] const ReasoningFormat& reasoning_format() const noexcept { return reasoning_format_; }
+    [[nodiscard]] bool calls_joined() const noexcept { return calls_joined_; }
+
+private:
+    CompiledChatTemplate(text::JinjaTemplate compiled, nlohmann::ordered_json special_tokens)
+        : compiled_(std::move(compiled)), special_tokens_(std::move(special_tokens)) {}
+
+    text::JinjaTemplate compiled_;
+    nlohmann::ordered_json special_tokens_;
+    // One bit per thinking effort, minimal through max, that the template renders without
+    // raising, found by rendering each once at resolve. A rejected effort renders as the nearest
+    // accepted one. Every bit is set until probing ends and whenever the probe cannot render.
+    std::uint8_t accepted_efforts_ = 0x3f;
+    bool use_off_ = false;
+    // Measured by rendering each instruction position once at resolve; see role_support().
+    ChatTemplateRoleSupport role_support_;
+    ReasoningFormat reasoning_format_;
+    bool calls_joined_ = false;
+};
+
+// Rewrites the instruction roles the active template cannot render where they arrived: a leading
+// developer turn becomes System, the role the same instructions occupy on templates without a
+// developer branch, and a System or developer turn after the first message becomes User. Text,
+// part count and position never change. A pure function so callers apply it only for the positions
+// the active template actually rejects.
+std::size_t lower_unsupported_instruction_roles(ChatTemplateRoleSupport support,
+                                                std::vector<ChatMessage>& messages);
+
+} // namespace infernix::models::qwen3_5::frontend

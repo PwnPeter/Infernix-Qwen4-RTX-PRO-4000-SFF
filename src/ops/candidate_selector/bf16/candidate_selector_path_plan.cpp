@@ -1,0 +1,62 @@
+#include "ops/candidate_selector/bf16/candidate_selector_path_plan.h"
+#include "ops/candidate_selector/bf16/candidate_selector_path_kernels.h"
+#include <stdexcept>
+
+namespace infernix::ops::detail {
+SelectorRoute candidate_selector_path_route(int steps, int batch) {
+    if (steps < 1 || steps > 15 || batch < 1 || batch > 8)
+        throw std::invalid_argument("invalid selector K/B");
+    // GB10 Direct/Lattice crossover (48 SMs, measured cold-graph, greedy+stochastic, K1..15 B1..8):
+    // Direct launches `batch` CTAs, so it saturates the device once batch >= 4 and wins at every K
+    // (the old rule forced Lattice here for K >= 5, costing 20-30% -- e.g. K8/B8 direct 16us vs
+    // lattice 22us). Below that Direct under-fills the SMs and the Lattice's K*B*16 CTAs win, but
+    // only from K >= 4 up: at short paths the Lattice's per-step build cost dominates, and K <= 3
+    // is within run-to-run noise at small batch -- the hot --draft-tokens 3 path -- so it stays Direct.
+    return (steps <= 3 || batch >= 4) ? SelectorRoute::Direct : SelectorRoute::Lattice;
+}
+
+const char* selector_route_name(SelectorRoute route) {
+    return route == SelectorRoute::Direct ? "direct.t512" : "lattice.t512";
+}
+
+const char* candidate_selector_path_route_name(int steps, int batch) {
+    return selector_route_name(candidate_selector_path_route(steps, batch));
+}
+
+void candidate_selector_path_dispatch(const Tensor& candidate_ids, const Tensor& unary_scores,
+                                      const Tensor& projected_hidden, const Tensor& anchors,
+                                      const Tensor& predecessor_codebook,
+                                      const Tensor& successor_codebook,
+                                      const Tensor& base_positions, const SamplingConfig* configs,
+                                      Tensor& drafts, Tensor& proposal_q, Tensor* confidence,
+                                      WorkspaceArena& workspace, float edge_softcap, bool couple_draws,
+                                      float draft_temp_cap, cudaStream_t stream) {
+    const auto route = candidate_selector_path_route(candidate_ids.ne[1], candidate_ids.ne[2]);
+    auto scope       = workspace.scope();
+    const auto scratch =
+        allocate_selector_workspace(workspace, route, candidate_ids.ne[1], candidate_ids.ne[2]);
+    const Tensor none{};
+    const Tensor* live[]{
+        &candidate_ids,      &unary_scores,   &projected_hidden, &anchors,   &predecessor_codebook,
+        &successor_codebook, &base_positions, &drafts,           &proposal_q,
+        confidence != nullptr ? confidence : &none};
+    for (const auto* work : {&scratch.edges}) {
+        if (!work->data) continue;
+        const auto begin = reinterpret_cast<std::uintptr_t>(work->data),
+                   end   = begin + work->bytes();
+        for (const auto* tensor : live) {
+            if (tensor->data == nullptr) continue;
+            const auto tb = reinterpret_cast<std::uintptr_t>(tensor->data);
+            if (begin < tb + tensor->bytes() && tb < end)
+                throw std::invalid_argument("selector workspace overlaps operand");
+        }
+        const auto cb = reinterpret_cast<std::uintptr_t>(configs);
+        if (begin < cb + candidate_ids.ne[2] * sizeof(SamplingConfig) && cb < end)
+            throw std::invalid_argument("selector workspace overlaps configs");
+    }
+    candidate_selector_path_launch(route, candidate_ids, unary_scores, projected_hidden, anchors,
+                                   predecessor_codebook, successor_codebook, base_positions,
+                                   configs, drafts, proposal_q, confidence, scratch, edge_softcap, couple_draws,
+                                   draft_temp_cap, stream);
+}
+} // namespace infernix::ops::detail

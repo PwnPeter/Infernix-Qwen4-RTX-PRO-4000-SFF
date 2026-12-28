@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cmake -S /src -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_CUDA_ARCHITECTURES=120a-real -DINFERNIX_CUDA_LINEINFO=OFF \
+    -DINFERNIX_SPLIT_CUDA_MODULES=ON -DINFERNIX_BUILD_APPS=ON \
+    -DBUILD_TESTING=OFF -DINFERNIX_BUILD_BENCHMARKS=OFF -DINFERNIX_LINK_JOBS=2 \
+    -DCMAKE_EXE_LINKER_FLAGS=-Wl,-rpath-link,/usr/local/cuda/lib64 "$@"

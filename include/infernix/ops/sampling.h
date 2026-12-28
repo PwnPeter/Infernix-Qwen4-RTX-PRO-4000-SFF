@@ -1,0 +1,177 @@
+#pragma once
+
+#include "core/arena.h"
+#include "core/tensor.h"
+
+#include <cstddef>
+#include <cstdint>
+
+#include <cuda_runtime.h> // cudaStream_t
+
+namespace infernix::ops {
+
+// Counter-based RNG subkey. Distinct purposes keep draws at the same logical position separate.
+enum SamplePurpose : std::int32_t {
+    kSamplePurposePrefill               = 0,
+    kSamplePurposeDecode                = 1,
+    kSamplePurposeSpeculativeAccept     = 2,
+    kSamplePurposeSpeculativeCorrection = 3,
+    kSamplePurposeSpeculativeBonus      = 4,
+    kSamplePurposeDFlash2Proposal       = 5,
+    // SamplingConfig::gumbel_max: the Gumbel noise of a token, keyed by the produced token's position.
+    kSamplePurposeGumbel = 6,
+    // Block verification's prefix tests, keyed by (L + i, purpose, i) for prefix i of the round at
+    // committed length L: block verification reads every prefix's uniform, so a later round must not
+    // meet one again (the token rule reads only up to its first rejection).
+    kSamplePurposeSpeculativeBlockAccept = 7,
+};
+
+// Borrowed round operand. Positions are contiguous packed vocabulary masks; null disables it.
+// Each consumed position must have at least one legal token. The caller carries dead-end status
+// separately and supplies a safe filler for dead/unreachable speculative positions.
+struct SamplingMask {
+    const std::uint32_t* words = nullptr;
+    std::int32_t stride        = 0;
+};
+
+// Device-resident sampling parameters and operands. token_counts is an optional device I32
+// [token_domain] committed generated-token occurrence-count array used by both penalties.
+struct SamplingConfig {
+    float temperature          = 0.0f; // <= 0 => greedy argmax over allowed tokens
+    std::int32_t top_k         = 20;   // runtime contract is [1,20]; Op defensively caps otherwise
+    float top_p                = 1.0f; // >= 1 => disabled
+    float min_p                = 0.0f; // <= 0 => disabled
+    float presence_penalty     = 0.0f;
+    float frequency_penalty    = 0.0f;
+    unsigned long long seed    = 0;
+    std::int32_t* token_counts = nullptr; // device [token_domain] i32, or null
+    // DRY (llama.cpp's sequence-aware repetition penalty): a device buffer a step's host fills with
+    // [int32 count, int32 token * count, float amount * count] (when dry_multi_column == 0), or
+    // [int32 off[0..cols-1], col0_data..., col1_data..., ...] (when dry_multi_column != 0, indexed
+    // by verification column / tree-node index `col`, where each column at dry + off[col] uses
+    // the single-column format), or null. The Op subtracts each listed token's amount before
+    // truncation.
+    const std::int32_t* dry     = nullptr;
+    std::int32_t dry_multi_column = 0;
+    // The host-side DRY parameters (off when dry_multiplier <= 0): the program computes the dry list
+    // with these and the token history each step.
+    float dry_multiplier            = 0.0f;
+    float dry_base                  = 1.75f;
+    std::int32_t dry_allowed_length = 2;
+    std::int32_t dry_penalty_last_n = -1;
+    SamplingMask mask;
+    // Optional device-addressable I32 (pinned host memory serves under UVA), or null: the Op sets
+    // it to 1 when the row's selection has no finite value, and never clears it. See sample().
+    std::int32_t* nonfinite = nullptr;
+    // Optional device-addressable I32 set to 1 by compact screened-head sampling when a masked or
+    // banned candidate has raw logit >= the best legal candidate (including all-masked columns),
+    // signaling the caller to re-run on full-vocab logits without conflating masking with NaN/Inf.
+    std::int32_t* compact_masked_top = nullptr;
+    // Positive-temperature draws by Gumbel-max (the reproducible and lossless routes): the token of
+    // the truncated support maximizing log p_v + g_v, g_v a standard Gumbel variate keyed by (seed, the
+    // produced token's position, v). Speculative verification then compares each draft with that
+    // token as greedy verification does, so speculation returns plain sampling's text.
+    bool gumbel_max = false;
+    // Optional single token excluded from selection (e.g. `<tool_call>` while inside `<think>`),
+    // lifted within a speculative round once an earlier draft emits `forbidden_until_token`
+    // (e.g. `</think>`). Negative values disable it.
+    std::int32_t forbidden_token       = -1;
+    std::int32_t forbidden_until_token = -1;
+    // Optional combined-branch gate token (e.g. `<tool_call>` inside `Union(structured, tools)`).
+    // When non-negative and `branch_mask_words` is non-null, `filter_combined_branch_masks`
+    // clears bit `branch_tool_token` in the active mask column when unconstrained argmax prefers a
+    // masked token and another valid alternative exists in the mask.
+    std::int32_t branch_tool_token   = -1;
+    std::uint32_t* branch_mask_words = nullptr;
+    bool full_vocabulary             = false;
+    std::int32_t reasoning_close     = -1;
+    std::int32_t reasoning_ends[2]   = {-1, -1};
+    std::int32_t reasoning_withheld  = -1;
+};
+
+// Caller-owned transient capacity for every parallel sampling-lane count in the inclusive
+// interval. For sample(), one lane is one batch row; speculative acceptance uses the same
+// workspace substrate for its verification columns. token_domain is the fixed route profile.
+// Invalid profiles or intervals throw; a legal single-block route returns zero.
+[[nodiscard]] std::size_t sampling_workspace_capacity_bytes(std::int32_t token_domain,
+                                                            std::int32_t min_lanes,
+                                                            std::int32_t max_lanes);
+
+/**
+ * Produces one token id per independent request row. `logits` is contiguous FP32 or BF16
+ * [physical_rows,B], `out` and `logical_positions` are contiguous I32 [B], and only vocabulary
+ * rows v in [0,token_domain) participate. `configs` is a device-resident contiguous
+ * SamplingConfig[B] array. Greedy and stochastic rows may coexist in one invocation.
+ * A non-null config.mask excludes vocabulary rows before argmax/top-k and normalization. sample()
+ * consumes mask position zero; speculative acceptance consumes its corresponding verify position.
+ *
+ * For row b with configs[b].temperature<=0:
+ *
+ * With either greedy or positive-temperature sampling, let
+ * c_v=configs[b].token_counts[v] (or zero when the pointer is null):
+ *
+ *   adjusted_v = float(logits[v,b])
+ *                - configs[b].presence_penalty * (c_v > 0)
+ *                - configs[b].frequency_penalty * c_v.
+ *
+ * A greedy row selects min argmax_v adjusted_v and skips filters and RNG. Candidates for a
+ * positive-temperature row are sorted by adjusted_v descending with lower token id breaking
+ * ties. Per-row top_k
+ * in [1,19] keeps that many candidates; top_k<=0 or top_k>=20 keeps min(20,token_domain).
+ * Candidate weights are exp(adjusted_v/temperature-max). min_p removes the suffix below
+ * min_p*max_weight; top_p keeps the shortest remaining prefix whose cumulative weight reaches
+ * top_p times the pre-truncation candidate weight. At least the best candidate remains, the
+ * support is renormalized, and one id is drawn for that row.
+ *
+ * Row b uses counter-based RNG key
+ * (configs[b].seed,logical_positions[b],purpose), without mutable RNG state or dependence on the
+ * compact row index. A gumbel_max row instead takes the Gumbel-max token of the support with noise
+ * keyed by (seed, P, v) for the produced token's position P: logical_positions[b] under
+ * kSamplePurposePrefill (the prompt's next position), logical_positions[b] + 1 otherwise (the
+ * input token's position). In every mode the selected token atomically increments
+ * configs[b].token_counts when it is non-null.
+ *
+ * A row has no finite selection when its greedy winner's adjusted value, or its best
+ * positive-temperature candidate, is NaN or infinite, or when no finite candidate remains (model
+ * execution failed; a nonempty mask is the caller's contract). Such a row writes 1 to
+ * *configs[b].nonfinite when it is non-null and publishes token 0 (counted as above), an id every
+ * consumer of the round can index; the caller fails the row's request instead of committing it.
+ * Rows with a finite selection are unaffected. Non-null token-count arrays belonging to distinct
+ * active requests must not alias. `out` must not overlap logits, configs, logical_positions, or any
+ * token-count array. The Op writes all of out, uses caller-owned transient storage reported by
+ * sampling_workspace_capacity_bytes(), and has no other persistent-state side effect than the
+ * counts and the non-finite flags.
+ */
+void sample(const Tensor& logits, Tensor& out, std::int32_t token_domain,
+            const SamplingConfig* configs, const Tensor& logical_positions, std::int32_t purpose,
+            WorkspaceArena& workspace, cudaStream_t stream, bool full_vocabulary_rows = false);
+
+void increment_licensed_token_counts(const Tensor& licensed_tokens, const Tensor& licensed_counts,
+                                     const SamplingConfig* configs, cudaStream_t stream);
+
+/**
+ * Filter active combined-branch grammar masks in place when the unconstrained penalty-adjusted
+ * argmax prefers a token disallowed by the mask while both `branch_tool_token` and at least one
+ * alternative token are permitted, preventing masked content openers from locking the grammar into
+ * the tool-call branch.
+ */
+void filter_combined_branch_masks(const Tensor& logits, std::int32_t token_domain,
+                                  const SamplingConfig* configs, cudaStream_t stream,
+                                  const Tensor& drafts = {}, const Tensor& current_extents = {},
+                                  const Tensor& tree_rows = {});
+
+/**
+ * Compact-candidate form of sample(): samples from compact_ids I32 [cap, B], compact_logits FP32
+ * [cap, B], and compact_counts I32 [B] (<= 64 candidates per column), matching sample()'s greedy,
+ * Gumbel-max, min-p, top-k, top-p, and nonfinite semantics with zero workspace.
+ */
+void sample_compact(const Tensor& compact_ids, const Tensor& compact_logits,
+                    const Tensor& compact_counts, Tensor& out, std::int32_t token_domain,
+                    const SamplingConfig* configs, const Tensor& logical_positions,
+                    std::int32_t purpose, cudaStream_t stream);
+
+// Adds every id in the contiguous non-empty I32 token_ids vector to the contiguous I32
+// [token_domain] committed count array. IDs must be in [0,token_domain).
+void increment_token_counts(const Tensor& token_ids, Tensor& token_counts, cudaStream_t stream);
+
+} // namespace infernix::ops

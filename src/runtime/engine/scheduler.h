@@ -1,0 +1,351 @@
+#pragma once
+
+#include "infernix/types.h"
+#include "runtime/contract/execution.h"
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <vector>
+
+namespace infernix::runtime {
+
+// Decode share between prefill units (EngineOptions::decode_share, infernix-serve --decode-share).
+// Each cycle runs one Control/Decode batch before its prefill turn. After an ordinary prefill unit of
+// wall time P that leaves at least `min_remaining_tokens` of its prompt (counted at unit boundaries)
+// while another lane waits to decode, prefill turns yield until Control/Decode work has had
+// share * P of wall time (the next cycle's batch included), so decode gets share / (1 + share) of the
+// wall time while a long prompt prefills; share 0 is one batch per unit. A prompt's last unit earns no
+// share. Only whole units interleave, so every prompt keeps its chunk grid and every output bit is
+// unchanged. Replay and recovering requests never yield.
+struct DecodeShare {
+    double share                       = 0.0; // in [0, 1]
+    std::uint32_t min_remaining_tokens = 0;
+};
+
+// Membership and fairness only. Native stores own every physical reservation.
+template <class Request>
+class Scheduler {
+public:
+    using RequestPtr     = std::shared_ptr<Request>;
+    using SequenceHandle = typename Request::SequenceHandle;
+
+    struct RoundMembership {
+        std::array<std::uint32_t, kMaximumConcurrency> lanes{};
+        std::array<SequenceHandle, kMaximumConcurrency> sequences{};
+        std::array<RoundBudget, kMaximumConcurrency> budgets{};
+        std::size_t size = 0;
+
+        [[nodiscard]] bool empty() const noexcept { return size == 0; }
+
+        [[nodiscard]] std::span<const std::uint32_t> lane_span() const noexcept {
+            return {lanes.data(), size};
+        }
+
+        [[nodiscard]] std::span<const SequenceHandle> sequence_span() const noexcept {
+            return {sequences.data(), size};
+        }
+
+        [[nodiscard]] std::span<const RoundBudget> budget_span() const noexcept {
+            return {budgets.data(), size};
+        }
+    };
+
+    struct ControlMembership {
+        std::array<std::uint32_t, kMaximumConcurrency> lanes{};
+        std::array<SequenceHandle, kMaximumConcurrency> sequences{};
+        std::vector<TokenId> tokens;
+        std::uint32_t row_stride = 0;
+        std::size_t size         = 0;
+
+        [[nodiscard]] bool empty() const noexcept { return size == 0; }
+
+        [[nodiscard]] std::span<const std::uint32_t> lane_span() const noexcept {
+            return {lanes.data(), size};
+        }
+
+        [[nodiscard]] std::span<const SequenceHandle> sequence_span() const noexcept {
+            return {sequences.data(), size};
+        }
+    };
+
+    template <class Slots>
+    [[nodiscard]] RoundMembership build_round_membership(const Slots& slots,
+                                                         std::uint32_t max_concurrency) const {
+        RoundMembership membership;
+        for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
+            const auto& request = slots[lane];
+            if (request == nullptr || !request->is_decode_ready()) { continue; }
+            if (!request->budget) {
+                throw std::logic_error("decode-ready request has no generation budget");
+            }
+            if (!request->sequence) {
+                throw std::logic_error("decode-ready request has no sequence handle");
+            }
+            membership.lanes[membership.size]     = lane;
+            membership.sequences[membership.size] = *request->sequence;
+            membership.budgets[membership.size]   = RoundBudget{
+                  .generated_tokens_remaining = request->recovery_pending
+                                                    ? 1U
+                                                    : request->output.model_token_budget_remaining(
+                                                        request->budget->remaining()),
+            };
+            if (membership.budgets[membership.size].generated_tokens_remaining == 0) {
+                throw std::logic_error("decode-ready request has no licensed model tokens");
+            }
+            ++membership.size;
+        }
+        return membership;
+    }
+
+    template <class Slots>
+    [[nodiscard]] ControlMembership build_control_membership(const Slots& slots,
+                                                             std::uint32_t max_concurrency) const {
+        ControlMembership membership;
+        for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
+            const auto& request = slots[lane];
+            if (request == nullptr || !request->is_control_ready()) { continue; }
+            if (!request->budget || !request->sequence) {
+                throw std::logic_error("control-ready request has no generation state");
+            }
+            const std::span<const TokenId> control = request->output.pending_control_tokens();
+            if (control.empty() || control.size() > request->budget->remaining()) {
+                throw std::logic_error("control-ready request has no admissible control span");
+            }
+            if (membership.row_stride == 0) {
+                membership.row_stride = static_cast<std::uint32_t>(control.size());
+                membership.tokens.reserve(static_cast<std::size_t>(membership.row_stride) *
+                                          max_concurrency);
+            } else if (control.size() != membership.row_stride) {
+                throw std::logic_error("compact control membership has ragged target spans");
+            }
+            membership.lanes[membership.size]     = lane;
+            membership.sequences[membership.size] = *request->sequence;
+            membership.tokens.insert(membership.tokens.end(), control.begin(), control.end());
+            ++membership.size;
+        }
+        return membership;
+    }
+
+    template <class Slots>
+    [[nodiscard]] std::optional<std::uint32_t>
+    next_prefill(const Slots& slots, std::uint32_t concurrency) const noexcept {
+        for (std::uint32_t offset = 0; offset < concurrency; ++offset) {
+            const std::uint32_t lane = (prefill_cursor_ + offset) % concurrency;
+            const auto& request      = slots[lane];
+            if (request && (request->is_prefilling() || request->is_replaying())) { return lane; }
+        }
+        return std::nullopt;
+    }
+
+    // Whether admitting `request` would pass a waiting request whose allowance is spent: one that arrived
+    // before it and that `concurrency` admissions already passed. The worker checks it before binding a
+    // fresh candidate, and only the worker changes an allowance (admitted).
+    [[nodiscard]] static bool passes_spent(const std::deque<RequestPtr>& fresh, const Request& request,
+                                           std::uint32_t concurrency) noexcept {
+        return std::any_of(fresh.begin(), fresh.end(), [&](const auto& waiting) {
+            return waiting->id < request.id && waiting->admission_bypasses >= concurrency;
+        });
+    }
+
+    void prefill_executed(std::uint32_t lane, std::uint32_t concurrency) noexcept {
+        prefill_cursor_ = (lane + 1U) % concurrency;
+    }
+
+    // Decode share between prefill units (DecodeShare).
+    void set_decode_share(DecodeShare policy) {
+        if (!(policy.share >= 0.0 && policy.share <= 1.0)) {
+            throw std::invalid_argument("decode share must lie in [0, 1]");
+        }
+        decode_share_ = policy;
+        decode_owed_ns_ = 0;
+    }
+
+    [[nodiscard]] const DecodeShare& decode_share() const noexcept { return decode_share_; }
+
+    // `remaining_tokens`: the prompt tokens still to prefill after the unit; `decode_waiting`:
+    // whether another lane is ready for Control/Decode work.
+    void prefill_unit_finished(std::uint64_t wall_ns, bool complete, std::uint32_t remaining_tokens,
+                               bool decode_waiting) noexcept {
+        if (decode_share_.share <= 0.0 || complete || !decode_waiting ||
+            remaining_tokens < decode_share_.min_remaining_tokens) {
+            decode_owed_ns_ = 0;
+            return;
+        }
+        // A batch's overshoot past the previous unit's share (at most one batch) is carried, so the
+        // long-run split follows the share.
+        decode_owed_ns_ = std::min<std::int64_t>(decode_owed_ns_, 0) +
+                          static_cast<std::int64_t>(decode_share_.share * static_cast<double>(wall_ns));
+    }
+
+    void decode_work_finished(std::uint64_t wall_ns) noexcept {
+        if (decode_owed_ns_ > 0) { decode_owed_ns_ -= static_cast<std::int64_t>(wall_ns); }
+    }
+
+    // A cycle without Control/Decode work ends the share: nothing it could buy is waiting.
+    void decode_work_absent() noexcept { decode_owed_ns_ = 0; }
+
+    // Whether this cycle's (unprotected) prefill turn gives way to further Control/Decode batches.
+    [[nodiscard]] bool prefill_yields() noexcept {
+        if (decode_owed_ns_ <= 0) { return false; }
+        ++decode_share_yields_;
+        return true;
+    }
+
+    [[nodiscard]] std::uint64_t decode_share_yields() const noexcept { return decode_share_yields_; }
+
+    // Queue/capacity changes start a bounded pass. Ordinary decode cycles only continue
+    // an unfinished pass; they do not restart failed admission checks.
+    void begin_admission_scan() noexcept { admission_scan_requested_ = true; }
+
+    [[nodiscard]] bool admission_scan_pending() const noexcept {
+        return admission_scan_requested_ || !admission_scan_remaining_.empty();
+    }
+
+    void admission_candidate_checked(std::uint64_t request_id) noexcept {
+        std::erase(admission_scan_remaining_, request_id);
+        if (request_id != admission_scan_head_) { scan_after_ = request_id; }
+    }
+
+    // Only a successful younger admission consumes the older request's bypass allowance.
+    [[nodiscard]] std::vector<RequestPtr> fresh_candidates(const std::deque<RequestPtr>& fresh,
+                                                           std::uint32_t concurrency) {
+        std::vector<RequestPtr> candidates;
+        if (fresh.empty()) {
+            admission_scan_requested_ = false;
+            admission_scan_remaining_.clear();
+            return candidates;
+        }
+        admission_scan_head_ = fresh.front()->id;
+        // The oldest waiting request whose allowance is spent: nothing that arrived after it may be admitted
+        // charged (passes_spent), so the scan holds it and what arrived before it.
+        std::optional<std::uint64_t> spent;
+        for (const auto& request : fresh) {
+            if (request->admission_bypasses >= concurrency && (!spent || request->id < *spent)) { spent = request->id; }
+        }
+        const auto eligible = [&](const Request& request) {
+            return !spent || request.id <= *spent;
+        };
+        if (admission_scan_requested_) {
+            admission_scan_remaining_.clear();
+            for (const auto& request : fresh) {
+                if (eligible(*request)) { admission_scan_remaining_.push_back(request->id); }
+            }
+            admission_scan_requested_ = false;
+        } else {
+            // Cancellation and a newly exhausted bypass allowance can remove eligibility
+            // while the pass is in progress. Keep tickets, not queue positions or iterators.
+            std::erase_if(admission_scan_remaining_, [&](std::uint64_t id) {
+                return std::none_of(fresh.begin(), fresh.end(),
+                                    [&](const auto& request) { return request->id == id && eligible(*request); });
+            });
+        }
+        if (admission_scan_remaining_.empty()) { return candidates; }
+        const auto remaining = [&](const RequestPtr& request) {
+            return std::find(admission_scan_remaining_.begin(), admission_scan_remaining_.end(), request->id) !=
+                   admission_scan_remaining_.end();
+        };
+        candidates.push_back(fresh.front());
+        // The spent request itself is always tried, ahead of the capped rest: nothing that arrived after it may
+        // take a lane it could use, so leaving it out would leave a free general lane idle behind it.
+        const auto spent_request = spent ? std::find_if(fresh.begin(), fresh.end(),
+                                                        [&](const auto& request) { return request->id == *spent; })
+                                         : fresh.end();
+        if (spent_request != fresh.end() && spent_request != fresh.begin() && remaining(*spent_request)) {
+            candidates.push_back(*spent_request);
+        }
+        // Behind the head: the other requests in the rotation after the last one checked.
+        std::vector<RequestPtr> younger;
+        for (std::size_t i = 1; i < fresh.size(); ++i) {
+            if (fresh.begin() + static_cast<std::ptrdiff_t>(i) == spent_request) { continue; }
+            if (eligible(*fresh[i]) && remaining(fresh[i])) { younger.push_back(fresh[i]); }
+        }
+        std::sort(younger.begin(), younger.end(),
+                  [](const auto& a, const auto& b) { return a->id < b->id; });
+        const auto next = std::find_if(younger.begin(), younger.end(), [&](const auto& request) {
+            return request->id > scan_after_;
+        });
+        std::rotate(younger.begin(), next, younger.end());
+        const auto count = std::min<std::size_t>(concurrency, younger.size());
+        candidates.insert(candidates.end(), younger.begin(), younger.begin() + count);
+        return candidates;
+    }
+
+    // `admitted` leaves the fresh queue and each waiting request that arrived before it is charged one
+    // bypass. The worker checks passes_spent before it binds, and only the worker changes allowances, so a
+    // spent allowance here is a broken invariant.
+    void admitted(const std::deque<RequestPtr>& fresh, const Request& admitted,
+                  std::uint32_t concurrency) const {
+        if (std::none_of(fresh.begin(), fresh.end(),
+                         [&](const auto& request) { return request->id == admitted.id; })) {
+            throw std::logic_error("admitted request is absent from the fresh queue");
+        }
+        if (passes_spent(fresh, admitted, concurrency)) {
+            throw std::logic_error("fresh admission exceeded the FIFO bypass allowance");
+        }
+        for (const auto& skipped : fresh) {
+            if (skipped->id < admitted.id) { ++skipped->admission_bypasses; }
+        }
+    }
+
+    template <class Slots>
+    [[nodiscard]] std::optional<std::uint32_t>
+    youngest_victim(const Slots& slots, std::uint32_t concurrency,
+                    std::optional<std::uint64_t> priority_ticket = std::nullopt) const noexcept {
+        std::optional<std::uint32_t> oldest;
+        std::optional<std::uint32_t> youngest;
+        for (std::uint32_t lane = 0; lane < concurrency; ++lane) {
+            const auto& request = slots[lane];
+            if (!request || request->is_materializing() || request->is_model_finished()) {
+                continue;
+            }
+            if (!oldest || request->id < slots[*oldest]->id) { oldest = lane; }
+            if (!request->recovery_pending &&
+                (!priority_ticket || request->id > *priority_ticket) &&
+                (!youngest || request->id > slots[*youngest]->id)) {
+                youngest = lane;
+            }
+        }
+        if (!priority_ticket && youngest == oldest) { return std::nullopt; }
+        return youngest;
+    }
+
+    void preempted() noexcept {
+        restoration_event_ = false;
+        // The paused request waits for a capacity event. Its free lane can immediately
+        // serve another request that fits the remaining physical capacity.
+        begin_admission_scan();
+    }
+
+    // Completion, cancellation or a committed permanent shrink can make a snapshot fit.
+    // Returning speculative scratch at the end of an ordinary unit does not call this.
+    void capacity_released() noexcept { restoration_event_ = true; }
+
+    [[nodiscard]] bool should_restore(bool have_paused, bool resident_empty) const noexcept {
+        return have_paused && (resident_empty || restoration_event_);
+    }
+
+    // A successful restore keeps priority through replay and its first new execution unit.
+    void restoration_blocked() noexcept { restoration_event_ = false; }
+
+    void paused_queue_empty() noexcept { restoration_event_ = false; }
+
+private:
+    std::uint32_t prefill_cursor_      = 0;
+    DecodeShare decode_share_;
+    std::int64_t decode_owed_ns_       = 0;
+    std::uint64_t decode_share_yields_ = 0;
+    std::uint64_t scan_after_          = 0;
+    std::uint64_t admission_scan_head_ = 0;
+    std::vector<std::uint64_t> admission_scan_remaining_;
+    bool admission_scan_requested_ = false;
+    bool restoration_event_        = false;
+};
+
+} // namespace infernix::runtime

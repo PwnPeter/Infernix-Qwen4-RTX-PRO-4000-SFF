@@ -1,0 +1,456 @@
+#pragma once
+
+#include "core/tensor.h"
+#include "core/weight.h"
+#include "ops/offloaded_sparse_moe/cpu/fetch_request.h"
+#include "ops/offloaded_sparse_moe/cpu/miss_request.h"
+#include "ops/offloaded_sparse_moe/cpu/w4a4_expert.h"
+
+#include <cuda_runtime.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+
+namespace infernix::ops {
+
+/**
+ * Routed experts of one MoE layer with experts held outside device memory
+ * (docs/maintainer/qwen3_8-flash-next-design.md §8.4-8.5, §16.2). For each column t:
+ *
+ *   logits     = FP32 [router; shared gate] x[:, t]             -> projection_fp32
+ *   p          = softmax(router logits[0:E, t]);  ids = top-k of p (lower id wins exact ties)
+ *   w_i        = p[ids_i] / sum_j p[ids_j]                      -> moe_route
+ *   s          = sigmoid(logits[E, t])  (the shared-expert gate)  -> moe_route
+ *   y_i        = expert ids_i applied to x[:, t] with the W4A4 arithmetic of design §16.2
+ *   y[:, t]    = bf16(sum_i w_i * y_i + s * y_shared[:, t])       -> moe_combine
+ *
+ * Expert placement is an execution resource, not a semantic input: an expert's record is read
+ * from a device frame when `frames[e] >= 0` and from the pinned host bank otherwise, and its
+ * BF16 output bits are identical either way. An expert with at most eight columns in a call takes
+ * the narrow route, whose products are exact integer sums: no batch shape, split or order changes
+ * a bit of its output, and the CPU engine (ops/offloaded_sparse_moe/cpu/w4a4_expert.h) returns
+ * the same bits. An expert with more columns (and one shared gate/up input scale) takes the wide
+ * route: the same A4 activations and BF16 boundaries, with the block products summed by FP32
+ * tensor cores (qualified against FP64; design §8.5, §13). Both routes depend only on the column
+ * count and the stored scales, never on placement. W4A16 experts (§16.2.1) are exact on every
+ * route, the wide one included (integer tensor cores), so their bits depend on neither placement
+ * nor column count. The opt-in 8-bit activation route (`--a8-activations`: MoeGgmlBank::a8,
+ * NarrowA16::kA8; LOSSY) keeps both invariances in the calls of at most 128 columns it takes (every
+ * job on its kernels, CPU-served misses in the same order); with WideA16::kA8 a wider call stays on the
+ * same 8-bit activations, its experts of at most eight columns on those kernels and its wider ones on
+ * int8 tensor-core tiles whose FP32 sums take a fixed order per output (placement- and column-count-
+ * invariant among them, but not the narrow kernels' bits). The route reads each router logit as its
+ * model's forward does (RouterLogits): FP32 for Qwen3.8-Flash-Next, or rounded once to BF16 for
+ * Qwen3.5-122B-A10B, whose router projection writes BF16 (Transformers' Qwen3_5MoeSparseMoeBlock; ties at that
+ * precision go to the lower id, as in the resident Qwen3.5 sparse MoE). Each logit is one FP32 dot
+ * product whose order depends only on H, so a column's routing is identical in every batch shape.
+ * Routing weights, the shared gate and the combine are FP32 evaluations rounded once; their oracle
+ * is the formula in FP64 over the logits as read.
+ */
+
+/// An optional column mask of a call laid out as rows of `width` columns (a verification round's
+/// [width, rows] columns): column t is live when t % width < valid[t / width] (device I32 [T /
+/// width], read at execution, so a captured call follows it). A masked column (a round's padding past
+/// a row's drafts) routes nowhere: it adds no dispatch entry, routed or shared, so no job, miss or
+/// prefetch, its ids, weights, gate and route-log ids are still the router's, and the combine writes
+/// y = 0 for it. Every live column's bits are those of the unmasked call. A call with a mask may have
+/// a shared job (MoeDispatch::shared_first) or not (a dense shared expert computed beside the call).
+struct MoeColumnMask {
+    const std::int32_t* valid = nullptr; // null: every column is live
+    std::int32_t width        = 0;
+};
+
+struct MoeRouting {
+    Tensor ids;         // I32 [k, T]
+    Tensor weights;     // FP32 [k, T]
+    Tensor shared_gate; // FP32 [T]
+    MoeColumnMask mask; // read by the dispatch and the combine
+};
+
+/// How the route reads the FP32 router logits: as stored, or each rounded once to BF16 (round to
+/// nearest even) before selection, the routing weights and the shared gate.
+enum class RouterLogits : std::uint8_t { kFp32, kBf16 };
+
+/// logits: FP32 [E + 1, T], the router rows followed by the shared-expert gate row.
+void moe_route(const Tensor& logits, std::int32_t top_k, MoeRouting& routing, cudaStream_t stream,
+               RouterLogits precision = RouterLogits::kFp32);
+
+/// The drafter pool (candidates §22 VM-01 variant B): moe_route over a pool of device
+/// slots. `slot_of` (device I32 [E]) maps each expert to its slot, or -1 when it has none; each column's
+/// top-k is taken among the experts with a slot, by moe_route's selection and weights arithmetic, and
+/// routing.ids receive their slots (the shared gate is moe_route's). `demand` (device I32 [E + 1]): word e
+/// gains 1 for each column whose unrestricted top-k holds expert e, slot or not, and word E for each such
+/// expert without a slot. When every expert has a slot and slot_of is the identity, the outputs are
+/// moe_route's bit for bit (with the same `precision`). At least top_k experts must have a slot.
+void moe_route_pooled(const Tensor& logits, std::int32_t top_k, const Tensor& slot_of, std::int32_t* demand,
+                      MoeRouting& routing, cudaStream_t stream, RouterLogits precision = RouterLogits::kFp32);
+
+/// The drafter pool: the pool's slot-table writes in stream order, by the SMs (no copy
+/// engine, so they never queue behind other streams' bulk copies): slot_of[expert[i]] = value[i], i < count.
+inline constexpr std::int32_t kMoePoolWrites = 8;
+struct MoePoolWrites {
+    std::int32_t count = 0;
+    std::int32_t expert[kMoePoolWrites]{};
+    std::int32_t value[kMoePoolWrites]{};
+};
+void moe_pool_write(std::int32_t* slot_of, const MoePoolWrites& writes, cudaStream_t stream);
+
+/// The drafter pool: moves n demand counts (device I32) into `host` (pinned, written by
+/// the SMs through its device mapping) and zeroes them, in stream order.
+void moe_pool_drain(std::int32_t* demand, std::int32_t* host, std::int32_t n, cudaStream_t stream);
+
+/// Device-side dispatch of the routed (column, slot) entries by expert. Every array is
+/// caller-owned device memory sized for `max_entries = k * T` entries and E experts.
+struct MoeDispatch {
+    std::int32_t* counts  = nullptr; // [E]
+    std::int32_t* offsets = nullptr; // [E + 1]
+    std::int32_t* cursor  = nullptr; // [E] scratch
+    std::int32_t* entries = nullptr; // [k*T]: t * k + slot, grouped by expert
+    std::int32_t* jobs    = nullptr; // [E]: experts with entries, ascending id
+    std::int32_t* job_count = nullptr; // [1]
+    // A dispatch with a shared job (shared_job of moe_dispatch): expert E (one past the routed ones)
+    // holds entries shared_first + t for every column t, after the k*T routed entries
+    // (shared_first = k*T); the arrays are then sized for E + 1 experts and k*T + T entries.
+    // Set by the dispatch call; 0x7FFFFFFF without a shared job.
+    std::int32_t shared_first = 0x7FFFFFFF;
+};
+
+[[nodiscard]] std::size_t moe_dispatch_bytes(std::int32_t experts, std::int32_t entries);
+[[nodiscard]] MoeDispatch carve_moe_dispatch(void* base, std::int32_t experts, std::int32_t entries);
+/// Fills `dispatch` from routing.ids: counts, offsets (exclusive scan, offsets[E] = k*T), jobs in
+/// ascending expert id, job_count, and entries grouped by expert (their order within an expert is
+/// unspecified). When `route_log` is not null it also receives a copy of the k*T ids. The arrays need
+/// no clearing between calls, so a captured call replays correctly. With `shared_job` the layer's
+/// shared expert is the last job: expert E with entries k*T + t (MoeDispatch::shared_first; the
+/// route log keeps the routed ids only).
+void moe_dispatch(const MoeRouting& routing, std::int32_t experts, MoeDispatch& dispatch,
+                  std::int32_t* route_log, cudaStream_t stream, bool shared_job = false);
+/// moe_route then moe_dispatch (experts = E of the logits), in one kernel for decode and
+/// verification widths.
+void moe_route_dispatch(const Tensor& logits, std::int32_t top_k, MoeRouting& routing, MoeDispatch& dispatch,
+                        std::int32_t* route_log, cudaStream_t stream,
+                        RouterLogits precision = RouterLogits::kFp32, bool shared_job = false);
+
+/// The layer's routed expert records: expert e's record is at frame_base + frames[e] *
+/// record_stride when frames[e] >= 0, else at host_records + e * record_stride (pinned host
+/// memory). scales: device [E] ExpertScales of the layer.
+///
+/// Non-resident records are first copied to `staging_slots` device slots (staging_base + i *
+/// record_stride) by a few CTAs that keep their reads within a compact address window, then read
+/// from there: pinned memory read by many CTAs at scattered offsets, as the expert kernels would,
+/// runs at under half the copy rate on the RTX 5090 (design section 8.6). The jobs run in passes
+/// of staging_slots jobs, so every miss is staged; staging_slots == 0 reads misses zero-copy.
+/// The staging slots are scratch of this call and are shared by every layer.
+/// CPU-served misses (design section 10.3). When enabled for a call (max_jobs > 0 and the call
+/// has at most max_columns <= kMaxCpuCallColumns columns), up to max_jobs <= kMaxCpuJobs of its
+/// non-resident experts with at most max_job_columns columns, the fewest-column ones first, are
+/// published as a request in mapped host memory, with the x columns they read (compacted: the
+/// request's column k is x's k-th column read by a chosen job, in column order), and computed by
+/// the host's expert engine (offloaded_moe::CpuMissService) while the GPU computes the other jobs.
+/// Calls of at least wide_from columns (prefill; 0: none) take wide_jobs as their cap instead.
+/// moe_experts returns after placing the host's outputs. The arithmetic is the same exact W4A4,
+/// so where an expert is computed never changes a bit. The wait lasts as long as the host's
+/// heartbeat word keeps changing; when it stops for MoeExpertSource::heartbeat_timeout_ns the call writes
+/// kErrorHostSilent to the source's error word and leaves its CPU outputs unwritten (without an
+/// error word, or without a heartbeat after 2 s, it traps).
+struct MoeCpuChannel {
+    offloaded_moe::MissRequest* request = nullptr; // mapped host memory
+    std::uint16_t* x                    = nullptr; // mapped BF16 [H, kMaxCpuXColumns]
+    const std::uint16_t* y              = nullptr; // mapped BF16 [H, max(max_jobs, wide_jobs) * kMaxCpuColumns]
+    const std::uint32_t* done           = nullptr; // mapped; the host writes the answered sequence
+    // Mapped; written before `done`: 0, or an errno value when an expert could not be computed (its
+    // record could not be read). Null for services without one.
+    const std::uint32_t* status         = nullptr;
+    const std::uint32_t* heartbeat      = nullptr; // mapped; changes at least every few ms while the host is alive
+    std::uint32_t* sequence             = nullptr; // device counter of published requests
+    std::int32_t layer                  = 0;
+    std::int32_t max_jobs               = 0;       // 0 disables
+    std::int32_t max_columns            = 0;
+    // misses / pcie_divisor of a call's misses stay on the GPU stage (0: the CPU takes up to
+    // max_jobs of them), so the CPU and the PCIe stage share the call's misses.
+    std::int32_t pcie_divisor           = 3;
+    // When > 0, (misses * pcie_share) >> 8 of them stay on the GPU stage instead of misses /
+    // pcie_divisor (a share in 256ths: Strata's measured link share, a temporary A/B of the Flash-Next
+    // design §19.3.12 divisor rule). One-column calls with a one-column divisor keep theirs.
+    std::int32_t pcie_share             = 0;
+    // One-column calls (plain decode) use this divisor instead (0: pcie_divisor). When
+    // one_column_divisor_device is set, they read it there at execution instead (a device I32 the
+    // caller rewrites between rounds, so captured graphs follow it: Qwen4Exp's plain decode by
+    // context; 0 or less: pcie_divisor).
+    std::int32_t one_column_divisor     = 0;
+    const std::int32_t* one_column_divisor_device = nullptr;
+    std::int32_t max_job_columns        = offloaded_moe::kMaxCpuColumns; // 1..kMaxCpuColumns
+    // Prefill CPU assist (design §19.3.1 P7): calls of at least wide_from columns (0: none) take up
+    // to wide_jobs <= kMaxCpuJobs CPU-served misses.
+    std::int32_t wide_from              = 0;
+    std::int32_t wide_jobs              = 0;
+    // The arithmetic the service computes W4A16 jobs with (CpuMissService::Options::narrow_a16);
+    // moe_experts requires it to equal the source's narrow_a16, so a CPU-served miss keeps the GPU's bits.
+    offloaded_moe::NarrowA16 narrow_a16 = offloaded_moe::NarrowA16::kExact;
+    // Whether the service computes 8-bit activation requests (CpuMissService::Options::ggml_a8); moe_experts
+    // requires it to equal the source's MoeGgmlBank::a8 for a GGUF bank.
+    std::int32_t ggml_a8 = 0;
+};
+
+/// Device memory a call warms into L2 while it waits for its CPU-served misses (design §19.3.3
+/// Phase 2): typically the next layer's first weights. Spans start 16-byte aligned; a span's bytes
+/// are rounded down to 16. Warming changes no result.
+struct MoeL2Warm {
+    static constexpr int kSpans = 12;
+    const void* ptr[kSpans]   = {};
+    std::size_t bytes[kSpans] = {};
+};
+
+/// The SSD expert tier's fetch channel (design §19.3.7; protocol in
+/// ops/offloaded_sparse_moe/cpu/fetch_request.h). With a host table, a call's SSD-only experts that
+/// no CPU job takes (and no F2 stream holds) are fetch-served: the call moves them to the end of
+/// dispatch.jobs (a stable partition; outputs are indexed by entry, so no bit changes), publishes
+/// them as one request before any pass, and its stage kernels copy each record from the host's
+/// answer as soon as it lands, so a pass waits only for its own records and the reads run under
+/// the earlier passes. One request is outstanding at a time (layers run in stream order).
+struct MoeFetchChannel {
+    offloaded_moe::FetchRequest* request        = nullptr; // mapped host memory
+    const offloaded_moe::FetchResponse* response = nullptr; // mapped host memory
+    std::uint64_t* consumed                     = nullptr; // mapped: sequence << 32 | records copied
+    std::uint32_t* sequence                     = nullptr; // device counter of published requests
+    const std::uint32_t* heartbeat              = nullptr; // mapped; changes while the host is alive
+    std::int32_t layer                          = 0;
+};
+
+/// The record geometry of an exact-arithmetic expert bank: a GGUF (ggml) bank
+/// (docs/maintainer/qwen3_8-flash-next-design.md §19.3.25, storage layouts §8: gate rows, up rows in gate_up_format, then
+/// down rows in down_format, every row verbatim ggml blocks) or a block-FP8 bank (fp8_expert_b128_v1,
+/// both formats FP8_E4M3FN_B128: the rows, one byte per weight, then their BF16 tile scales;
+/// storage layouts §9). gate_up_format == NVFP4_MUL selects the NVFP4 record and its
+/// routes. Both banks run exact A16 arithmetic on every column count, so their outputs depend on
+/// neither placement nor batch.
+struct MoeGgmlBank {
+    QType gate_up_format       = QType::NVFP4_MUL;
+    QType down_format          = QType::NVFP4_MUL;
+    std::uint32_t gate_row_bytes = 0;
+    std::uint32_t down_row_bytes = 0;
+    std::uint64_t record_bytes = 0; // bytes a stage copies: the record rounded up to 16 (within its stride)
+    // --a8-activations (LOSSY, opt-in; ops/ggml/ggml_a8.h): a call of at most 128 columns runs every job on the
+    // 8-bit activation kernels, and its CPU-served misses take the CPU route's 8-bit functions (the same bits);
+    // wider calls keep the exact and BF16 routes, or with MoeExpertSource::wide_a16 = WideA16::kA8 stay on 8-bit
+    // activations (their wide experts on int8 tiles, ops/ggml/ggml_a8_tile.cuh). A GGUF bank only (not block-FP8).
+    bool a8 = false;
+};
+
+struct MoeExpertSource {
+    const std::uint8_t* frame_base   = nullptr;
+    const std::int32_t* frames       = nullptr; // device [E]
+    // A non-resident expert's host record: host_table[e] when host_table is set (device [E] of
+    // host pointers, the SSD tier's RAM slots, design §19.3.7; a null entry is an SSD-only expert:
+    // CPU jobs take those first and read them through the service's RecordProvider, and the fetch
+    // channel serves the rest), else host_records + e *
+    // record_stride. A record is read from a frame, a host pointer or a landing; its bits are
+    // identical in each.
+    const std::uint8_t* host_records = nullptr;
+    const std::uint8_t* const* host_table = nullptr;
+    // Optional mapped word: a call that cannot serve an expert (an SSD-only record with no CPU job
+    // and no fetch channel, a record the host could not read, or a host whose heartbeat stopped)
+    // writes layer << 16 | code there (offloaded_moe::kError* or an errno); that call's outputs are
+    // undefined and the caller must fail the round. The word is the caller's to clear.
+    std::uint32_t* error = nullptr;
+    // How long the CPU wait and the fetch poller wait on a heartbeat that stands still (GPU time)
+    // before they write kErrorHostSilent / kErrorFetchSilent.
+    std::uint64_t heartbeat_timeout_ns = offloaded_moe::kHeartbeatTimeoutNs;
+    // TEMPORARY (INFERNIX_TMP_REPLAY_BENCH): optional device word; each call's CPU wait adds the GPU
+    // nanoseconds it waited for the host's answer (the replay bench's waits, subtracted from its
+    // round time).
+    unsigned long long* wait_ns = nullptr;
+    std::uint64_t record_stride      = 0;
+    const offloaded_moe::ExpertScales* scales = nullptr;
+    // The layer's expert arithmetic: W4A4 with stored input scales (§16.2), or W4A16 for experts
+    // stored without activation scales (§16.2.1; scales then hold the multipliers in alpha_*). The
+    // CPU channel's service must compute with the same arithmetic.
+    offloaded_moe::ExpertActivation activation = offloaded_moe::ExpertActivation::kA4;
+    // W4A16 experts' wide route: exact (default) or the two-term A4 fast path (design §19.3.23); the
+    // workspace must be sized for the same choice. Narrow routes and W4A4 experts ignore it. kA8
+    // (`--a8-activations` at prefill widths, LOSSY, opt-in; needs MoeGgmlBank::a8 for a GGUF bank or
+    // NarrowA16::kA8 for an NVFP4 W4A16 bank): a call of more than 128 columns stays on the 8-bit activations,
+    // its experts of at most kMaxColumns columns on the 8-bit narrow kernels (CPU-served misses on the CPU
+    // route's 8-bit functions) and its wider experts on int8 tensor-core tiles (offloaded_moe::WideA16).
+    offloaded_moe::WideA16 wide_a16 = offloaded_moe::WideA16::kExact;
+    // W4A16 experts' narrow route (experts of at most kMaxColumns columns in the call): exact (default)
+    // or expert-a4-residual-decode's two-term A4 with exact sums (offloaded_moe::NarrowA16; NVFP4 banks
+    // at Flash-Next's geometry, any wide route but kLossless). kA8 is `--a8-activations` (LOSSY, opt-in;
+    // NVFP4 banks at either registered geometry, any wide route but kLossless): x and h as ggml_a8.h's
+    // 8-bit slices, ops/offloaded_sparse_moe/nvfp4_a8.h's arithmetic; a call of at most
+    // nvfp4_a8::kMaxCallColumns (128) columns then runs every job on the 8-bit kernels, whatever its
+    // column count (no wide route, no narrow ring, the shared job included), so an expert's output depends
+    // on neither its placement nor its column count; wider calls keep wide_a16's routes (WideA16::kA8: the 8-bit
+    // wide route). The workspace is
+    // the one wide_a16 sizes; a CPU channel must carry the same choice. W4A4 experts ignore it.
+    offloaded_moe::NarrowA16 narrow_a16 = offloaded_moe::NarrowA16::kExact;
+    // With kLossless: the design reference's expert activations (offloaded_moe::LosslessExpertDesign).
+    offloaded_moe::LosslessExpertDesign lossless_design = offloaded_moe::LosslessExpertDesign::kNone;
+    std::uint8_t* staging_base  = nullptr;
+    std::int32_t staging_slots  = 0;
+    MoeCpuChannel cpu;
+    MoeFetchChannel fetch; // with host_table only; needs staging_slots > 0 and max_jobs <= kMaxFetch
+    // Optional overlap of staging with compute for calls of several passes (prefill chunks): the
+    // slots are split in two halves and pass p+1 is staged on `overlap_stream` while pass p
+    // computes. The stream and the five events (start, staged[2], consumed[2]) are caller-owned;
+    // the stream is otherwise idle. Not for calls captured into a CUDA graph.
+    cudaStream_t overlap_stream = nullptr;
+    cudaEvent_t overlap_events[5] = {};
+    // Optional fork for calls of one pass (decode and verification widths; may be captured into a
+    // CUDA graph): the pass's misses are staged and computed on `fork_stream` while the calling
+    // stream computes the resident experts. The calling stream joins the fork in
+    // moe_experts_cpu_wait (immediately when wait_for_cpu is true). The stream and both events
+    // (fork, join) are caller-owned; the stream is otherwise idle.
+    cudaStream_t fork_stream = nullptr;
+    cudaEvent_t fork_events[2] = {};
+    // Optional with the fork: a forked call without a fetch channel stages its misses in two launches on
+    // `fork_stream`, every miss's gate/up bytes and then its down bytes, and computes them on
+    // `split_stream`: the gate/up pass once the first launch is done (beside the second), the down pass
+    // once the second is (the events: gate/up staged, down staged); the join (fork_events[1]) is then
+    // recorded on `split_stream`. The same bytes and kernels, so the same outputs. Caller-owned; the
+    // stream is otherwise idle.
+    cudaStream_t split_stream = nullptr;
+    cudaEvent_t split_events[2] = {};
+    // Optional landing for forked calls (design §19.3.5 S4; ignored by every other route): the n-th
+    // staged miss in job order (CPU-served misses excluded) is copied into frame landing[n]
+    // (frame_base + landing[n] * record_stride) instead of a staging slot when n < landing_slots
+    // and landing[n] >= 0, and stage block 0 writes landed[n] = its expert; other entries of
+    // `landed` are left as they are. Device arrays of landing_slots <= kMaxLandingSlots entries.
+    // The frames must be free (no expert, not read by this call); the caller adopts the landed
+    // experts afterwards. Results are unchanged: a landed record is read exactly as a staged one.
+    const std::int32_t* landing = nullptr;
+    std::int32_t* landed        = nullptr;
+    std::int32_t landing_slots  = 0;
+    // Prefetched into L2 by extra CTAs of the CPU wait while the host computes this call's misses
+    // (only when a request was published).
+    MoeL2Warm l2_warm;
+    // Optional streamed records (design §19.3.8 F2): prefetched (device [E]) gives, for a
+    // non-resident expert, the slot whose record the caller has already copied to prefetch_base +
+    // slot * prefetch_stride (ordered before this call), or -1. Such an expert is read there like a
+    // resident one: never staged and never CPU-served (the CPU takes misses the stream left out).
+    const std::int32_t* prefetched     = nullptr;
+    const std::uint8_t* prefetch_base  = nullptr;
+    std::uint64_t prefetch_stride      = 0; // 0 means frame_stride's
+    // The pitch of device frames, staging slots and landings; 0 means record_stride. The caller's
+    // frames of a layer's bank have that bank's record stride (a frame pool per record size).
+    std::uint64_t frame_stride = 0;
+    MoeGgmlBank ggml;
+    // The bank's expert geometry (offloaded_moe::ExpertShape): Qwen3.8-Flash-Next's H 2560 / I 640
+    // for every bank, or Qwen3.5-122B-A10B's H 3072 / I 1024 for NVFP4 W4A16 banks on the exact, A4
+    // residual and lossless routes. x and outputs have shape.hidden rows; the CPU channel's service serves the
+    // same geometry.
+    offloaded_moe::ExpertShape shape = offloaded_moe::kFlashNextShape;
+    // The layer's shared expert as the call's last job (design §8.6; NVFP4 W4A16 banks): expert
+    // index shared_expert (= E, one past the routed experts; -1: none) of a dispatch made with
+    // shared_job, its record shared_record (device memory, the bank's record layout: always
+    // resident, never staged or CPU-served) and scales[E] its multipliers (so scales holds E + 1).
+    // Its outputs are the last T columns of outputs, which has k*T + T columns.
+    std::int32_t shared_expert         = -1;
+    const std::uint8_t* shared_record  = nullptr;
+    // Approximate tail skip (0: off; 1..top_k-1): in CPU-served or resident (staging_slots == 0,
+    // no fetch, width >= 2) calls, an expert of at most kMaxColumns columns that every column of the
+    // call routes at top-k slot >= tail_skip_rank (the smallest router weights) is neither staged,
+    // fetched nor computed: its outputs are omitted (and routing_weights entries zeroed in place
+    // when provided) and the other experts keep their weights (no renormalisation). The routing ids
+    // and route log are unchanged, so the expert is still credited as routed.
+    std::int32_t tail_skip_rank = 0;
+    // Optional batch-shared draft expert pruning (0.0f: off): in verify calls with width >= 2,
+    // any routed expert of at most kMaxColumns columns not used by any lane's base column
+    // (t % draft_prune_stride == 0) whose batch-summed routing weight sum(g_{t,e}) < draft_prune_threshold
+    // is skipped (on CPU-served calls, only uncached misses; routing_weights zeroed in place).
+    float draft_prune_threshold      = 0.0F;
+    std::int32_t draft_prune_stride  = 0;
+    float* routing_weights           = nullptr; // device FP32 [k, T], indexed by entry = t * k + slot; mutated in place (pruned/skipped entries zeroed)
+    // Use native sm_121a NVFP4 OMMA kernels for narrow/medium (1..8 column) W4A4 jobs instead of DP4A.
+    bool omma_narrow = false;
+    // Optional fused weighted scatter-accumulate buffer (BF16 [H, T]) for device-resident W4A4
+    // prefill: when non-null alongside routing_weights, narrow and wide Down kernels atomicAdd
+    // weighted expert outputs directly into [H, T] (L2-resident on GB10) instead of materializing [H, k*T] BF16.
+    void* fused_combine_bf16 = nullptr;
+};
+
+/// Workspace of one moe_experts call of `columns` (T) columns and `entries` (k*T) routed entries
+/// with the layer's expert geometry (MoeExpertSource::shape) and arithmetic.
+[[nodiscard]] std::size_t moe_experts_workspace_bytes(const offloaded_moe::ExpertShape& shape, std::int32_t max_jobs,
+                                                      std::int32_t entries, std::int32_t columns,
+                                                      offloaded_moe::ExpertActivation activation,
+                                                      offloaded_moe::WideA16 wide_a16 = offloaded_moe::WideA16::kExact);
+
+/// x: BF16 [H, T]. outputs: BF16 [H, k*T], column t*k + slot receives expert ids[slot, t]'s
+/// output for column t. max_jobs bounds the job count the grid covers (min(E, k*T)).
+///
+/// With wait_for_cpu == false the call returns before placing CPU-served outputs; the caller may
+/// enqueue unrelated work (the shared expert) and must call moe_experts_cpu_wait with the same
+/// arguments before reading `outputs`. The workspace stays reserved until then.
+/// With x_prepared the caller ran moe_experts_prepare for this call, ordered before it.
+void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource& source,
+                 std::int32_t top_k, std::int32_t max_jobs, void* workspace, Tensor& outputs,
+                 cudaStream_t stream, bool wait_for_cpu = true, bool dispatch_planned = false, bool x_prepared = false);
+
+/// The routing-independent part of the moe_experts call with these x, source, max_jobs, workspace and outputs
+/// (its activation encoding), which needs neither the dispatch nor the CPU plan: run on any stream after x's
+/// producer, so it overlaps the router and the route, and ordered before that call, which passes x_prepared.
+void moe_experts_prepare(const Tensor& x, const MoeExpertSource& source, std::int32_t max_jobs, void* workspace,
+                         const Tensor& outputs, cudaStream_t stream);
+
+/// Whether moe_experts_prepare launches anything for that call (a fork that moves no work only adds dependencies).
+[[nodiscard]] bool moe_experts_prepares(const Tensor& x, const MoeExpertSource& source, std::int32_t max_jobs,
+                                        void* workspace, const Tensor& outputs);
+
+/// moe_route_dispatch and, for a CPU-served call of decode or verification width, the CPU plan of
+/// the moe_experts call with these x, source, max_jobs, workspace and outputs (and, with a fetch
+/// channel, its fetch plan), in one kernel. A single-pass resident W4A4 dispatch can also prepare
+/// its narrow jobs, tiles and inverse scatter, or directly pack the routed BF16 input on long calls.
+/// Keep x and the workspace intact through the matching moe_experts call, passing this return
+/// value as dispatch_planned. No change to logical entry indices or within-token rank order.
+[[nodiscard]] bool moe_route_dispatch_plan(const Tensor& logits, std::int32_t top_k, MoeRouting& routing,
+                                           MoeDispatch& dispatch, std::int32_t* route_log, const Tensor& x,
+                                           const MoeExpertSource& source, std::int32_t max_jobs, void* workspace,
+                                           const Tensor& outputs, cudaStream_t stream,
+                                           RouterLogits precision = RouterLogits::kFp32,
+                                           bool shared_job = false);
+
+/// Fast 35B router-MMA form. Project 256 expert rows into the front of
+/// logits_scratch [257,T]. The top-8 warp computes the shared gate directly
+/// from BF16 x and the [2048,1] shared_score weight. On success dispatch
+/// and the resident plan are complete. False submits no work.
+[[nodiscard]] bool try_moe_router_score_plan(const Tensor& x, const Tensor& router, const Tensor& shared_score,
+                                             Tensor& logits_scratch, MoeRouting& routing, MoeDispatch& dispatch,
+                                             std::int32_t* route_log, const MoeExpertSource& source,
+                                             std::int32_t max_jobs, void* workspace, const Tensor& outputs,
+                                             cudaStream_t stream);
+
+/// Waits for the host's answer to a moe_experts call made with wait_for_cpu == false and places
+/// its outputs; a no-op when that call published no request.
+void moe_experts_cpu_wait(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource& source,
+                          std::int32_t max_jobs, void* workspace, Tensor& outputs, cudaStream_t stream);
+
+/// y = bf16(sum_slot w * outputs + shared_gate * shared), BF16 [H, T]; 0 in a column
+/// routing.mask masks.
+void moe_combine(const Tensor& outputs, const MoeRouting& routing, const Tensor& shared, Tensor& y,
+                 cudaStream_t stream);
+/// moe_combine followed by hyper_connection_inject(y, inject, residual) without materializing y:
+/// residual[s*H+d, t] = bf16(residual[s*H+d, t] + inject[s, t] * y[d, t]), y the BF16 combine of
+/// column t, with the same bits as the two calls. inject: FP32 [S, T]; residual: BF16 [S*H, T].
+/// With stream_mean set, the same kernel pass also writes the stream mean of the injected
+/// residual columns [first, first + stream_mean->ne[1]) into it (BF16 [H, n], any row pitch),
+/// the same bits as hyper_connection_stream_mean on the updated residual. Masked columns take
+/// the mean of their untouched residual, as that call would.
+/// With next_norm_weight and next_norm_out set, the same call also writes the per-stream RMSNorm
+/// of the updated residual (with unit-offset next_norm_weight and next_norm_eps > 0) into
+/// next_norm_out (BF16 [S*H, T]), matching hyper_connection_norm bits.
+/// An aligned FP32 [S,T] output instead requests inverse RMS before the affine weight.
+/// With a simultaneous mean this form requires unmasked aligned BF16 vec8 inputs,
+/// H=2048, S=4 and a 16-byte aligned, vector-pitched mean. All T inverse RMS
+/// columns are written, including the prefix outside the mean window.
+void moe_combine_inject(const Tensor& outputs, const MoeRouting& routing, const Tensor& shared,
+                        const Tensor& inject, Tensor& residual, cudaStream_t stream,
+                        const Tensor* stream_mean = nullptr,
+                        std::int32_t stream_mean_first_column = 0,
+                        const Tensor* next_norm_weight = nullptr,
+                        Tensor* next_norm_out = nullptr,
+                        float next_norm_eps = 0.0F,
+                        Tensor* residual_fp8_scale = nullptr);
+
+} // namespace infernix::ops

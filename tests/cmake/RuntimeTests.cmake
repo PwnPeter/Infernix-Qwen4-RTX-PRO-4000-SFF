@@ -1,0 +1,74 @@
+infernix_add_test(infernix_scheduler_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_scheduler.cpp"
+  LIBRARIES infernix_runtime_support)
+
+infernix_add_test(infernix_engine_output_error_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_engine_output_error.cpp"
+  LIBRARIES infernix_runtime_support)
+set_tests_properties(infernix_engine_output_error_test PROPERTIES SKIP_RETURN_CODE 77)
+
+infernix_add_test(infernix_context_cost_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_context_cost.cpp"
+  LIBRARIES infernix_runtime_support infernix::json)
+
+infernix_add_test(infernix_prefix_cache_index_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_prefix_cache_index.cpp"
+  LIBRARIES infernix_runtime_support)
+
+# The block drafters' draft-length policy (--draft-tokens auto with DFlash or DFlash2): the calibrated
+# length, the expected tokens of a prefix and the calibration's updates.
+infernix_add_test(infernix_draft_length_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_draft_length.cpp"
+  LIBRARIES infernix_runtime_support)
+
+infernix_add_test(infernix_hybrid_cache_defaults_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_hybrid_cache_defaults.cpp"
+  LIBRARIES infernix_engine infernix_core infernix::json)
+
+infernix_add_test(infernix_kv_capacity_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_kv_capacity.cpp"
+  LIBRARIES infernix_runtime_support)
+
+# Inkling 2's KV fit: the start and Engine::plan check the pool against what it was sized in (kv_sizing_bytes), not
+# free_device_bytes (CPU only).
+infernix_add_test(infernix_inkling2_kv_fit_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_inkling2_kv_fit.cpp"
+  LIBRARIES infernix_engine infernix_core infernix::json)
+
+# Inkling 2's normalization with the cache disabled resolves the hybrid fields the serve side reads
+# unconditionally (metrics, the request log, the operational log): device_snapshot_slots is 0, not empty.
+infernix_add_test(infernix_inkling2_cache_disabled_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_inkling2_cache_disabled.cpp"
+  LIBRARIES infernix_engine infernix_core infernix::json)
+
+infernix_add_test(infernix_sampling_defaults_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_sampling_defaults.cpp"
+  LIBRARIES infernix_engine infernix_core)
+
+infernix_add_test(infernix_grammar_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_grammar.cpp"
+  LIBRARIES infernix_grammar)
+
+infernix_add_test(infernix_regex_choice_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../text/test_regex_choice.cpp"
+  LIBRARIES infernix_grammar infernix::json)
+
+add_test(NAME infernix_regex_choice_oracle_test
+  COMMAND ${CMAKE_COMMAND} -E env
+    "INFERNIX_REGEX_PROBE=$<TARGET_FILE:infernix_regex_choice_test>"
+    ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/tests/text/test_regex_choice.py)
+
+infernix_add_test(infernix_json_schema_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../text/test_json_schema.cpp"
+  LIBRARIES infernix_grammar infernix::json)
+
+add_test(NAME infernix_json_schema_oracle_test
+  COMMAND ${CMAKE_COMMAND} -E env
+    "INFERNIX_SCHEMA_PROBE=$<TARGET_FILE:infernix_json_schema_test>"
+    ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/tests/text/test_json_schema.py)
+
+infernix_add_test(infernix_engine_options_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_engine_options.cpp"
+  LIBRARIES infernix_engine infernix_core)
+
+set_tests_properties(infernix_engine_options_test PROPERTIES SKIP_RETURN_CODE 77)

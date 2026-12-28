@@ -1,0 +1,179 @@
+#pragma once
+
+#include "models/registry.h"
+#include "infernix/types.h"
+
+#include <algorithm>
+#include <filesystem>
+#include <string_view>
+
+namespace infernix::models {
+
+struct LoadOptions {
+    EnginePurpose purpose                  = EnginePurpose::Generation;
+    bool vision                            = false;
+    bool vision_offload                    = false;
+    std::uint32_t vision_max_merged_tokens = 32768;
+    SpeculativeBackend speculative         = SpeculativeBackend::None;
+    ProposalHead proposal_head             = ProposalHead::Full;
+    float rope_yarn_factor                 = 1.0F;
+    // The lossless route (EngineOptions::lossless): every Use binds A16Only; the model runs its lossless
+    // route.
+    bool lossless = false;
+    // The design reference (EngineOptions::reference, with lossless): every Use keeps its declared
+    // activation permission, which the lossless route applies as the design (lossless-route.md §3b), and
+    // K and V cross the KV format reference_kv's codec (bf16 without the reference).
+    bool reference              = false;
+    KvCacheStorage reference_kv = KvCacheStorage::BFloat16;
+    // Qwen4Exp: routed expert banks whose 4-bit activations are optional run them (W4A4).
+    bool expert_a4_activations = false;
+    bool expert_a16_activations = false;
+    bool a16_activations       = false;
+    bool a8_dense              = false;
+    // Offloaded routed expert banks (Qwen4Exp, Qwen3.5 with offloaded experts) stay in the artifact
+    // and are read in place by the SSD expert tier (Flash-Next design §19.3.7) instead of being
+    // pinned in host memory.
+    bool stream_experts = false;
+    bool expert_csf     = false;
+    // Qwen4Exp DFlash2: the companion artifact of the drafter (SpeculativeOptions::draft_model).
+    std::filesystem::path draft_model;
+    std::filesystem::path lora;
+    float lora_scale = 1.0F;
+    std::filesystem::path ablate;
+    // Qwen4Exp: the artifact's 2-bit screens (--screen-heads). proposal_head_screen binds
+    // screen/proposal_head when present for MTP --lm-head-draft (artifacts without it load as before).
+    // lm_head_screen optionally binds screen/output_head when present and screenable (set by the
+    // engine when FastPath::ScreenedLmHead has qualified configurations). screened_lm_head is the
+    // explicit --fast-path screened-lm-head candidate (binds screen/output_head or refuses).
+    bool proposal_head_screen = false;
+    bool lm_head_screen       = false;
+    bool screened_lm_head     = false;
+    // Qwen3.5 (EngineOptions::embedding_host): the token embedding stays in pinned host memory, gathered
+    // zero-copy, as an artifact with offloaded experts already keeps it.
+    bool embedding_host = false;
+    // --spec mtp generation off the lossless route (candidates §22 VM-01 variant B): the MTP drafter's routed experts
+    // stay in pinned host memory and its draft steps route among the experts a pool of device slots holds
+    // (runtime/expert_offload/drafter_pool.h), where the model can pool them: Qwen4Exp, and Qwen3.5 with offloaded
+    // experts, each with its measured slot count (Config::mtp_expert_slots). False: the bank is device-resident.
+    bool mtp_expert_pool = false;
+    // Qwen4Exp on an integrated GPU (GB10) -- THE DEFAULT there since 2026-10-14: the routed expert
+    // banks land in device memory through the ordinary weight upload instead of being pinned in host
+    // memory. On unified DRAM that is one draw per byte instead of two (pinned bank plus its frame
+    // copies), nothing has to be streamed or staged, and the kernel reads records straight from
+    // their final home.
+    bool device_experts = false;
+    // NemoChonk on a discrete GPU (e.g. RTX 5090): bind routed MXFP4 experts as HostPinned so
+    // they stay in system RAM behind a VRAM LFRU expert cache.
+    bool offload_experts = false;
+    bool pack_bf16      = false;
+    bool hc_q8_repack   = false;
+    bool q8_weights     = false;
+    bool w4_weights     = false;
+
+    bool operator==(const LoadOptions&) const = default;
+
+    // Vision offload keeps the vision tower in pinned system RAM and streams it through borrowed
+    // device memory per encode window; requires vision plus an evictable weight ladder.
+    [[nodiscard]] bool overlay_vision() const noexcept { return vision && vision_offload; }
+
+    [[nodiscard]] bool speculative_enabled() const noexcept {
+        return speculative != SpeculativeBackend::None;
+    }
+
+    [[nodiscard]] bool mtp() const noexcept { return speculative == SpeculativeBackend::Mtp; }
+
+    [[nodiscard]] bool dflash() const noexcept { return speculative == SpeculativeBackend::DFlash; }
+
+    [[nodiscard]] bool dflash2() const noexcept {
+        return speculative == SpeculativeBackend::DFlash2;
+    }
+
+    [[nodiscard]] bool dspine() const noexcept { return speculative == SpeculativeBackend::DSpine; }
+
+    [[nodiscard]] bool masked_draft() const noexcept { return dflash() || dflash2() || dspine(); }
+
+    [[nodiscard]] bool proposal_enabled() const noexcept {
+        return purpose == EnginePurpose::Generation && speculative != SpeculativeBackend::None &&
+               proposal_head == ProposalHead::Optimized;
+    }
+
+    [[nodiscard]] std::string_view speculative_component() const noexcept {
+        switch (speculative) {
+        case SpeculativeBackend::None:
+            return {};
+        case SpeculativeBackend::Mtp:
+            return "mtp";
+        case SpeculativeBackend::DFlash:
+            return "dflash";
+        case SpeculativeBackend::DFlash2:
+            return "dflash2";
+        case SpeculativeBackend::DSpark:
+            return "dspark";
+        case SpeculativeBackend::DSpine:
+            return "dspine";
+        }
+        return {};
+    }
+};
+
+[[nodiscard]] constexpr bool is_masked_draft_backend(SpeculativeBackend backend) noexcept {
+    return backend == SpeculativeBackend::DFlash || backend == SpeculativeBackend::DFlash2 ||
+           backend == SpeculativeBackend::DSpine;
+}
+
+[[nodiscard]] constexpr bool is_sparse_draft_backend(SpeculativeBackend backend) noexcept {
+    return backend == SpeculativeBackend::DFlash2 || backend == SpeculativeBackend::DSpine;
+}
+
+// --vision-offload auto: on for Qwen4Exp, whose expert cache lends the encode window's device
+// memory (design §19.3.2); off for Qwen3.5, which borrows it from an evictable weight ladder.
+[[nodiscard]] constexpr bool resolve_vision_offload(VisionOffload mode, Architecture architecture) noexcept {
+    return mode == VisionOffload::On || (mode == VisionOffload::Auto && architecture == Architecture::Qwen4Exp);
+}
+
+[[nodiscard]] inline LoadOptions load_options(const EngineOptions& options, Architecture architecture) {
+    return {.purpose                  = options.purpose,
+            .vision                   = options.enable_vision,
+            .vision_offload           = resolve_vision_offload(options.vision_offload, architecture),
+            .vision_max_merged_tokens = options.vision_max_merged_tokens,
+            .speculative              = options.speculative.backend,
+            .proposal_head            = options.speculative.proposal_head,
+            .rope_yarn_factor         = options.rope_yarn_factor,
+            .lossless                 = options.lossless,
+            .reference                = options.reference,
+            .reference_kv             = options.reference ? options.kv_cache : KvCacheStorage::BFloat16,
+            .expert_a4_activations    = options.expert_a4_activations,
+            .expert_a16_activations   = architecture == Architecture::Qwen4Exp &&
+                                      (options.expert_a16_activations || options.a8_activations),
+            .a16_activations          = architecture != Architecture::Qwen4Exp && options.expert_a16_activations,
+            .expert_csf               = options.expert_csf,
+            .draft_model              = options.speculative.draft_model,
+            .lora                     = options.lora_path,
+            .lora_scale               = options.lora_scale,
+            .ablate                   = options.ablate_sidecar_path,
+            // The screens are Qwen4Exp's (a Qwen3.5 Program compares these options with its loaded ones).
+            .proposal_head_screen     = architecture == Architecture::Qwen4Exp &&
+                                    options.purpose == EnginePurpose::Generation &&
+                                    options.speculative.backend == SpeculativeBackend::Mtp &&
+                                    options.speculative.proposal_head == ProposalHead::Optimized,
+            .lm_head_screen           = false,
+            .screened_lm_head         = architecture == Architecture::Qwen4Exp && !options.lossless &&
+                                    std::find(options.fast_path_candidates.begin(), options.fast_path_candidates.end(),
+                                              FastPath::ScreenedLmHead) != options.fast_path_candidates.end(),
+            .embedding_host           = options.embedding_host,
+            // The pool follows every request's drafts, so drafts depend on the other requests; outputs do not where
+            // verification decides alone (the fast route, and the reproducible route, whose verification is
+            // width-invariant and sampling Gumbel-max). No speculation is lossless.
+            .mtp_expert_pool = !options.lossless && options.purpose == EnginePurpose::Generation &&
+                               options.speculative.backend == SpeculativeBackend::Mtp,
+            .pack_bf16 = (architecture == Architecture::Qwen4Exp || architecture == Architecture::Inkling2Loop) &&
+                         !options.lossless,
+            .hc_q8_repack    = architecture == Architecture::Qwen4Exp && options.a8_activations && !options.lossless &&
+                            options.fast_paths,
+            .q8_weights = architecture == Architecture::Inkling2Loop && options.q8_weights && !options.lossless &&
+                          options.fast_paths,
+            .w4_weights = architecture == Architecture::Inkling2Loop && options.w4_weights && !options.lossless &&
+                          options.fast_paths};
+}
+
+} // namespace infernix::models

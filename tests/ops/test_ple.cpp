@@ -1,0 +1,754 @@
+// PLE n-gram embedding injection (include/infernix/ops/ple.h) against independent oracles:
+//   - ple_embed: exact. An E4M3 code times a BF16 scale is exact in FP32 (4 x 8 significant bits),
+//     so each output must equal the FP64 product rounded once to BF16. The E4M3 decoding here is
+//     independent of the device conversion; NaN codes are not represented inputs.
+//   - ple_gate: the FP64 formula (unit-offset RMSNorm per stream, signed-sqrt gate, sigmoid,
+//     conv-input RMSNorm). Each output is rounded once from an FP32 evaluation, so it lies within
+//     one BF16 ULP of the FP64 value (relative 2^-7, with an absolute floor for values near 0).
+//   - ple_conv_inject: the residual update R += gated + SiLU(causal dilated depthwise conv of the
+//     conv inputs over the sequence's history), against FP64 with the same one-rounding bound on
+//     the updated residual, and the state shift exactly: the history becomes the trailing span
+//     columns of (old history, this call's conv inputs), in place or into another slot; an empty
+//     destination leaves every state unchanged; untouched slots and guards stay intact.
+//   - ple_gate_conv_inject: at one column per sequence (width == 1) with a state update it must be
+//     bitwise-identical to the composed pair (residual and states, BF16 and FP32 norms, in-place
+//     and moved slots), must match the end-to-end FP64 formula (with the conv consuming the
+//     once-rounded gate outputs), and at any other width it takes the composed route exactly.
+
+#include "infernix/ops/ple.h"
+#include "infernix/ops/speculative_tree.h"
+#include "ops/op_family.h"
+
+#include "core/arena.h"
+#include "core/decode_graph.h"
+#include "core/device.h"
+#include "ops/op_check.h"
+#include "ops/op_tester.h"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <random>
+#include <span>
+#include <string>
+#include <vector>
+
+using namespace infernix;
+using namespace infernix::test;
+
+namespace {
+
+int g_failures = 0;
+
+void expect(bool ok, const std::string& what) {
+    if (!ok) {
+        std::fprintf(stderr, "FAIL: %s\n", what.c_str());
+        ++g_failures;
+    }
+}
+
+// FP8 E4M3FN: 1 sign, 4 exponent (bias 7), 3 mantissa bits; exponent 0 is subnormal; S.1111.111 is
+// NaN (no infinities).
+double decode_e4m3(std::uint8_t code) {
+    const int sign     = code >> 7;
+    const int exponent = (code >> 3) & 0xF;
+    const int mantissa = code & 0x7;
+    const double magnitude = exponent == 0 ? std::ldexp(mantissa / 8.0, -6)
+                                           : std::ldexp(1.0 + mantissa / 8.0, exponent - 7);
+    return sign != 0 ? -magnitude : magnitude;
+}
+
+bool e4m3_nan(std::uint8_t code) { return (code & 0x7F) == 0x7F; }
+
+std::uint16_t bf16_of(double value) { return f32_to_bf16(static_cast<float>(value)); }
+
+double bf16_value(std::uint16_t bits) { return static_cast<double>(bf16_to_f32(bits)); }
+
+std::vector<std::uint16_t> random_bf16(std::size_t count, std::mt19937& rng, float lo, float hi) {
+    std::uniform_real_distribution<float> dist(lo, hi);
+    std::vector<std::uint16_t> out(count);
+    for (auto& v : out) { v = f32_to_bf16(dist(rng)); }
+    return out;
+}
+
+// One BF16 ULP of the FP64 value (2^-7 relative at worst), with an absolute floor near zero.
+constexpr PointwiseCriterion kOneRounding{.absolute = 1.0e-6, .relative = 1.0 / 128.0};
+
+void test_embed(int width, int heads, int columns, std::uint32_t seed) {
+    const std::string label = "ple_embed W=" + std::to_string(width) + " heads=" + std::to_string(heads) +
+                              " T=" + std::to_string(columns);
+    std::mt19937 rng(seed);
+    const std::size_t elements = static_cast<std::size_t>(width) * heads;
+    std::vector<std::uint8_t> rows(elements * columns);
+    // Every non-NaN code appears (including both zeros and the subnormals), then random ones.
+    std::size_t next = 0;
+    for (int code = 0; code < 256 && next < rows.size(); ++code) {
+        if (!e4m3_nan(static_cast<std::uint8_t>(code))) { rows[next++] = static_cast<std::uint8_t>(code); }
+    }
+    std::uniform_int_distribution<int> any_code(0, 255);
+    for (; next < rows.size(); ++next) {
+        std::uint8_t code = 0x7F;
+        while (e4m3_nan(code)) { code = static_cast<std::uint8_t>(any_code(rng)); }
+        rows[next] = code;
+    }
+    for (const float scale_value : {0.0234375F, -1.75F, 3.0e-3F}) {
+        const std::uint16_t scale = f32_to_bf16(scale_value);
+        DeviceBuffer d_rows  = to_device(rows);
+        DeviceBuffer d_scale = to_device(std::vector<std::uint16_t>{scale});
+        GuardedDeviceBuffer d_out(elements * columns * sizeof(std::uint16_t));
+        d_out.fill(0xFF);
+        Tensor t_rows(d_rows.p, DType::U8, {width, heads, columns});
+        Tensor t_scale(d_scale.p, DType::BF16, {1});
+        Tensor t_out(d_out.data(), DType::BF16, {static_cast<std::int32_t>(elements), columns});
+        ops::ple_embed(t_rows, t_scale, t_out, nullptr);
+        cuda_synchronize();
+        const auto got = from_device<std::uint16_t>(d_out.data(), elements * columns);
+        std::vector<std::uint16_t> want(elements * columns);
+        // out[h * W + j, t] = bf16(e4m3(rows[j, h, t]) * scale): rows are [W, heads, T] with W fastest,
+        // so the flat index is the same on both sides.
+        for (std::size_t i = 0; i < want.size(); ++i) { want[i] = bf16_of(decode_e4m3(rows[i]) * bf16_value(scale)); }
+        g_failures += verify_exact((label + " scale " + std::to_string(scale_value)).c_str(), got, want);
+        g_failures += d_out.verify_guards(label);
+    }
+}
+
+// Launch a captured shape three times. The independent E4M3 oracle consumes
+// the represented source bytes selected by the fixture, never another kernel.
+void test_cached_embed(int heads, int columns, bool pinned, bool offset = false) {
+    constexpr std::size_t width = 128;
+    const auto n = static_cast<std::uint32_t>(heads * columns);
+    const auto bytes = width * n;
+    DeviceContext device;
+    auto stream = device.stream;
+    GuardedDeviceBuffer cache(bytes), out(2 * bytes, offset ? 272 : 256);
+    PinnedHostBuffer staging(bytes), commands(sizeof(ops::PleRowTransfer) * n);
+    PinnedHostBuffer flag(2 * sizeof(std::uint32_t));
+    auto* ready = static_cast<std::uint32_t*>(flag.data());
+    auto* rows = static_cast<std::uint8_t*>(staging.data());
+    auto* cmd = static_cast<ops::PleRowTransfer*>(commands.data());
+    DeviceBuffer d_commands(commands.size()), d_expected(sizeof(std::uint32_t));
+    const auto scale = f32_to_bf16(0.003F);
+    auto d_scale = to_device(std::vector<std::uint16_t>{scale});
+    Tensor factor(d_scale.p, DType::BF16, {1});
+    Tensor result(out.data(), DType::BF16, {128 * heads, columns});
+    const ops::PleDeviceCache plan{cache.data(), pinned ? cmd : static_cast<ops::PleRowTransfer*>(d_commands.p), n, pinned};
+    DecodeGraphDefinition definition;
+    DecodeGraphExecutable graph;
+    definition.capture(stream, [&] {
+        upload_pinned(d_expected.p, ready + 1, sizeof(std::uint32_t), stream);
+        if (!pinned) { upload_pinned(d_commands.p, cmd, commands.size(), stream); }
+        ops::ple_cached_embed_fp8(plan, rows, factor, ready, static_cast<const std::uint32_t*>(d_expected.p),
+                                  nullptr, nullptr, result, stream);
+    });
+    graph.instantiate(definition);
+    std::vector<std::uint8_t> original(bytes);
+    for (std::size_t i = 0; i < bytes; ++i) {
+        const auto code = static_cast<std::uint8_t>(i + (i >> 8));
+        original[i] = e4m3_nan(code) ? 0x7e : code;
+    }
+    const auto label = std::string(pinned ? "prefill" : "decode") + " cached PLE T=" + std::to_string(columns);
+    for (int pass = 0; pass < 3; ++pass) {
+        std::vector<std::uint16_t> want(bytes);
+        for (std::size_t i = 0; i < bytes; ++i) { rows[i] = pass == 0 ? original[i] : original[bytes - 1 - i]; }
+        for (std::uint32_t r = 0; r < n; ++r) {
+            const bool cold = pass == 0 || (pass == 1 && r % 3 == 0);
+            const auto slot = pass == 0 ? r : n - 1 - r;
+            const auto source = pass == 1 ? r / 3 : r;
+            cmd[r] = {cold ? (ops::kPleCacheStagingBit | source) : slot, pass == 0 ? slot : UINT32_MAX};
+            for (std::size_t d = 0; d < width; ++d) {
+                const auto code = cold ? rows[source * width + d] : original[slot * width + d];
+                want[r * width + d] = bf16_of(decode_e4m3(code) * bf16_value(scale));
+            }
+        }
+        ready[1] = pass == 2 ? 0U : static_cast<std::uint32_t>(pass + 1);
+        publish_pinned_word(ready, pass + 1);
+        graph.launch(stream);
+        device.synchronize();
+        g_failures += verify_exact(label.c_str(), from_device<std::uint16_t>(out.data(), bytes), want);
+        g_failures += verify_exact("PLE raw cache bytes", from_device<std::uint8_t>(cache.data(), bytes), original);
+        g_failures += cache.verify_guards(label) + out.verify_guards(label);
+    }
+}
+
+struct GateReference {
+    std::vector<double> gated, normalized;
+};
+
+GateReference gate_reference(const std::vector<std::uint16_t>& key, const std::vector<std::uint16_t>& value,
+                             const std::vector<std::uint16_t>& residual, const std::vector<std::uint16_t>& key_norm,
+                             const std::vector<std::uint16_t>& query_norm, const std::vector<std::uint16_t>& conv_norm,
+                             int streams, int hidden, int columns, double eps) {
+    const std::size_t width = static_cast<std::size_t>(streams) * hidden;
+    GateReference out{std::vector<double>(width * columns), std::vector<double>(width * columns)};
+    for (int t = 0; t < columns; ++t) {
+        for (int s = 0; s < streams; ++s) {
+            const std::size_t base = static_cast<std::size_t>(t) * width + static_cast<std::size_t>(s) * hidden;
+            double key_sq = 0, query_sq = 0;
+            for (int d = 0; d < hidden; ++d) {
+                key_sq += bf16_value(key[base + d]) * bf16_value(key[base + d]);
+                query_sq += bf16_value(residual[base + d]) * bf16_value(residual[base + d]);
+            }
+            const double key_inv   = 1.0 / std::sqrt(key_sq / hidden + eps);
+            const double query_inv = 1.0 / std::sqrt(query_sq / hidden + eps);
+            double dot = 0;
+            for (int d = 0; d < hidden; ++d) {
+                const std::size_t c = static_cast<std::size_t>(s) * hidden + d;
+                dot += bf16_value(key[base + d]) * key_inv * (1.0 + bf16_value(key_norm[c])) *
+                       bf16_value(residual[base + d]) * query_inv * (1.0 + bf16_value(query_norm[c]));
+            }
+            double g = dot / std::sqrt(static_cast<double>(hidden));
+            g        = std::copysign(std::sqrt(std::max(std::abs(g), 1.0e-6)), g);
+            const double gate = 1.0 / (1.0 + std::exp(-g));
+            double gated_sq   = 0;
+            for (int d = 0; d < hidden; ++d) {
+                const double v = gate * bf16_value(value[static_cast<std::size_t>(t) * hidden + d]);
+                out.gated[base + d] = v;
+                gated_sq += v * v;
+            }
+            const double gated_inv = 1.0 / std::sqrt(gated_sq / hidden + eps);
+            for (int d = 0; d < hidden; ++d) {
+                const std::size_t c = static_cast<std::size_t>(s) * hidden + d;
+                out.normalized[base + d] = out.gated[base + d] * gated_inv * (1.0 + bf16_value(conv_norm[c]));
+            }
+        }
+    }
+    return out;
+}
+
+void test_gate(int streams, int hidden, int columns, std::uint32_t seed) {
+    const std::string label = "ple_gate S=" + std::to_string(streams) + " H=" + std::to_string(hidden) +
+                              " T=" + std::to_string(columns);
+    std::mt19937 rng(seed);
+    const std::size_t width = static_cast<std::size_t>(streams) * hidden;
+    const auto key          = random_bf16(width * columns, rng, -2.0F, 2.0F);
+    const auto value        = random_bf16(static_cast<std::size_t>(hidden) * columns, rng, -1.5F, 1.5F);
+    auto residual           = random_bf16(width * columns, rng, -3.0F, 3.0F);
+    // One column whose stream correlates with its key: a large gate on top of the near-zero ones.
+    for (int d = 0; d < hidden; ++d) { residual[d] = key[d]; }
+    const auto key_norm   = random_bf16(width, rng, -0.5F, 0.5F);
+    const auto query_norm = random_bf16(width, rng, -0.5F, 0.5F);
+    const auto conv_norm  = random_bf16(width, rng, -0.5F, 0.5F);
+    const float eps       = 1.0e-6F;
+
+    DeviceBuffer d_key = to_device(key), d_value = to_device(value), d_residual = to_device(residual);
+    DeviceBuffer d_key_norm = to_device(key_norm), d_query_norm = to_device(query_norm),
+                 d_conv_norm = to_device(conv_norm);
+    GuardedDeviceBuffer d_gated(width * columns * 2), d_normalized(width * columns * 2);
+    d_gated.fill(0xFF);
+    d_normalized.fill(0xFF);
+    const auto W = static_cast<std::int32_t>(width);
+    Tensor t_key(d_key.p, DType::BF16, {W, columns});
+    Tensor t_value(d_value.p, DType::BF16, {hidden, columns});
+    Tensor t_residual(d_residual.p, DType::BF16, {W, columns});
+    Tensor t_key_norm(d_key_norm.p, DType::BF16, {W});
+    Tensor t_query_norm(d_query_norm.p, DType::BF16, {W});
+    Tensor t_conv_norm(d_conv_norm.p, DType::BF16, {W});
+    Tensor t_gated(d_gated.data(), DType::BF16, {W, columns});
+    Tensor t_normalized(d_normalized.data(), DType::BF16, {W, columns});
+    ops::ple_gate(t_key, t_value, t_residual, t_key_norm, t_query_norm, t_conv_norm, streams, eps, t_gated,
+                  t_normalized, nullptr);
+    cuda_synchronize();
+
+    const GateReference ref =
+        gate_reference(key, value, residual, key_norm, query_norm, conv_norm, streams, hidden, columns, eps);
+    const auto gated      = from_device_bf16(d_gated.data(), width * columns);
+    const auto normalized = from_device_bf16(d_normalized.data(), width * columns);
+    g_failures += verify_pointwise(label + " gated", gated, ref.gated, kOneRounding);
+    g_failures += verify_pointwise(label + " normalized", normalized, ref.normalized, kOneRounding);
+    g_failures += d_gated.verify_guards(label + " gated");
+    g_failures += d_normalized.verify_guards(label + " normalized");
+    // The inputs are read only.
+    g_failures += verify_exact((label + " residual preserved").c_str(),
+                               from_device<std::uint16_t>(d_residual, residual.size()), residual);
+}
+
+// sequences x width columns over `slots` state slots; sequence i reads source[i] and, when
+// `commit`, writes destination[i].
+void test_conv(int channels, int taps, int dilation, int sequences, int width, bool commit, bool distinct,
+               std::uint32_t seed) {
+    const std::string label = "ple_conv_inject C=" + std::to_string(channels) + " K=" + std::to_string(taps) +
+                              " d=" + std::to_string(dilation) + " B=" + std::to_string(sequences) +
+                              " W=" + std::to_string(width) + (commit ? (distinct ? " moved" : " in place") : " verify");
+    std::mt19937 rng(seed);
+    const int span    = (taps - 1) * dilation;
+    const int columns = sequences * width;
+    const int slots   = 2 * sequences + 1;
+    const std::size_t C = static_cast<std::size_t>(channels);
+    const auto gated      = random_bf16(C * columns, rng, -1.0F, 1.0F);
+    const auto normalized = random_bf16(C * columns, rng, -2.0F, 2.0F);
+    const auto weight     = random_bf16(C * taps, rng, -0.8F, 0.8F);
+    const auto states     = random_bf16(C * span * slots, rng, -2.0F, 2.0F);
+    const auto residual   = random_bf16(C * columns, rng, -4.0F, 4.0F);
+    std::vector<std::int32_t> source(sequences), destination(sequences);
+    for (int i = 0; i < sequences; ++i) {
+        source[i]      = 2 * i + 1;
+        destination[i] = distinct ? 2 * i : source[i];
+    }
+
+    DeviceBuffer d_gated = to_device(gated), d_normalized = to_device(normalized), d_weight = to_device(weight);
+    DeviceBuffer d_source = to_device(source), d_destination = to_device(destination);
+    GuardedDeviceBuffer d_states(states.size() * 2), d_residual(residual.size() * 2);
+    d_states.copy_from_host(states.data(), states.size() * 2);
+    d_residual.copy_from_host(residual.data(), residual.size() * 2);
+    Tensor t_gated(d_gated.p, DType::BF16, {channels, columns});
+    Tensor t_normalized(d_normalized.p, DType::BF16, {channels, columns});
+    Tensor t_weight(d_weight.p, DType::BF16, {channels, taps});
+    Tensor t_states(d_states.data(), DType::BF16, {channels, span, slots});
+    Tensor t_source(d_source.p, DType::I32, {sequences});
+    Tensor t_destination = commit ? Tensor(d_destination.p, DType::I32, {sequences}) : Tensor{};
+    Tensor t_residual(d_residual.data(), DType::BF16, {channels, columns});
+    ops::ple_conv_inject(t_gated, t_normalized, t_weight, dilation, t_states, t_source, t_destination, t_residual,
+                         nullptr);
+    cuda_synchronize();
+
+    // The history of sequence i, oldest first: its slot's span columns, then this call's inputs.
+    const auto history = [&](int sequence, int channel, int index) -> double {
+        if (index < span) {
+            return bf16_value(states[(static_cast<std::size_t>(source[sequence]) * span + index) * C + channel]);
+        }
+        return bf16_value(normalized[(static_cast<std::size_t>(sequence) * width + (index - span)) * C + channel]);
+    };
+    std::vector<double> want_residual(residual.size());
+    for (int sequence = 0; sequence < sequences; ++sequence) {
+        for (int local = 0; local < width; ++local) {
+            for (int c = 0; c < channels; ++c) {
+                double acc = 0;
+                for (int j = 0; j < taps; ++j) {
+                    acc += bf16_value(weight[static_cast<std::size_t>(j) * C + c]) *
+                           history(sequence, c, span + local - (taps - 1 - j) * dilation);
+                }
+                const std::size_t i = (static_cast<std::size_t>(sequence) * width + local) * C + c;
+                want_residual[i]    = bf16_value(residual[i]) + bf16_value(gated[i]) + acc / (1.0 + std::exp(-acc));
+            }
+        }
+    }
+    g_failures += verify_pointwise(label + " residual", from_device_bf16(d_residual.data(), residual.size()),
+                                   want_residual, kOneRounding);
+
+    std::vector<std::uint16_t> want_states = states;
+    if (commit) {
+        for (int sequence = 0; sequence < sequences; ++sequence) {
+            for (int k = 0; k < span; ++k) {
+                for (int c = 0; c < channels; ++c) {
+                    want_states[(static_cast<std::size_t>(destination[sequence]) * span + k) * C + c] =
+                        bf16_of(history(sequence, c, width + k));
+                }
+            }
+        }
+    }
+    g_failures += verify_exact((label + " states").c_str(), from_device<std::uint16_t>(d_states.data(), states.size()),
+                               want_states);
+    g_failures += d_states.verify_guards(label + " states");
+    g_failures += d_residual.verify_guards(label + " residual");
+}
+
+// ple_gate_conv_inject on identical copies against the composed ple_gate + ple_conv_inject: the
+// updated residual and the shifted states must agree bit for bit, and the entrypoint must take the
+// fused kernel (which never writes gated/normalized) exactly when the geometry is one column per
+// sequence with an aligned vectorizable gate and convolution and a folded span. The residual is
+// also checked against the end-to-end FP64 formula, where the convolution consumes the gate's
+// once-rounded outputs.
+void test_gate_conv(int streams, int hidden, int taps, int dilation, int sequences, int width, bool distinct,
+                    bool fp32_norms, std::uint32_t seed, bool record = false, int tail = 0) {
+    const std::string label = "ple_gate_conv_inject S=" + std::to_string(streams) + " H=" + std::to_string(hidden) +
+                              " K=" + std::to_string(taps) + " d=" + std::to_string(dilation) +
+                              " B=" + std::to_string(sequences) + " W=" + std::to_string(width) +
+                              (fp32_norms ? " f32" : " bf16") + (distinct ? " moved" : " in place");
+    std::mt19937 rng(seed);
+    const int span    = (taps - 1) * dilation;
+    const int columns = tail ? width + tail : sequences * width;
+    const int slots   = 2 * sequences + 1;
+    const std::size_t W = static_cast<std::size_t>(streams) * hidden;
+    const auto key      = random_bf16(W * columns, rng, -2.0F, 2.0F);
+    const auto value    = random_bf16(static_cast<std::size_t>(hidden) * columns, rng, -1.5F, 1.5F);
+    const auto residual = random_bf16(W * columns, rng, -3.0F, 3.0F);
+    const auto weight   = random_bf16(W * taps, rng, -0.8F, 0.8F);
+    const auto states   = random_bf16(static_cast<std::size_t>(W) * span * slots, rng, -2.0F, 2.0F);
+    const auto key_norm_bits   = random_bf16(W, rng, -0.5F, 0.5F);
+    const auto query_norm_bits = random_bf16(W, rng, -0.5F, 0.5F);
+    const auto conv_norm_bits  = random_bf16(W, rng, -0.5F, 0.5F);
+    std::vector<std::int32_t> source(sequences), destination(sequences);
+    for (int i = 0; i < sequences; ++i) {
+        source[i]      = 2 * i + 1;
+        destination[i] = distinct ? 2 * i : source[i];
+    }
+    const float eps = 1.0e-6F;
+
+    DeviceBuffer d_key = to_device(key), d_value = to_device(value), d_weight = to_device(weight);
+    DeviceBuffer d_source = to_device(source), d_destination = to_device(destination);
+    const auto as_float = [](const std::vector<std::uint16_t>& v) {
+        std::vector<float> f(v.size());
+        for (std::size_t i = 0; i < v.size(); ++i) { f[i] = bf16_to_f32(v[i]); }
+        return f;
+    };
+    const DType norm_type = fp32_norms ? DType::FP32 : DType::BF16;
+    DeviceBuffer d_key_norm =
+        fp32_norms ? to_device(as_float(key_norm_bits)) : to_device(key_norm_bits);
+    DeviceBuffer d_query_norm =
+        fp32_norms ? to_device(as_float(query_norm_bits)) : to_device(query_norm_bits);
+    DeviceBuffer d_conv_norm =
+        fp32_norms ? to_device(as_float(conv_norm_bits)) : to_device(conv_norm_bits);
+
+    const auto launch = [&](bool fused, GuardedDeviceBuffer& d_residual, GuardedDeviceBuffer& d_states,
+                            GuardedDeviceBuffer& d_gated, GuardedDeviceBuffer& d_normalized) {
+        const auto W32 = static_cast<std::int32_t>(W);
+        Tensor t_key(d_key.p, DType::BF16, {W32, columns});
+        Tensor t_value(d_value.p, DType::BF16, {static_cast<std::int32_t>(hidden), columns});
+        Tensor t_residual(d_residual.data(), DType::BF16, {W32, columns});
+        Tensor t_key_norm(d_key_norm.p, norm_type, {W32});
+        Tensor t_query_norm(d_query_norm.p, norm_type, {W32});
+        Tensor t_conv_norm(d_conv_norm.p, norm_type, {W32});
+        Tensor t_weight(d_weight.p, DType::BF16, {W32, taps});
+        Tensor t_states(d_states.data(), DType::BF16, {W32, span, slots});
+        Tensor t_source(d_source.p, DType::I32, {sequences});
+        Tensor t_destination = record ? Tensor{} : Tensor(d_destination.p, DType::I32, {sequences});
+        Tensor t_gated(d_gated.data(), DType::BF16, {W32, columns});
+        Tensor t_normalized(d_normalized.data(), DType::BF16, {W32, columns});
+        if (fused) {
+            ops::ple_gate_conv_inject(t_key, t_value, t_residual, t_key_norm, t_query_norm, t_conv_norm, streams, eps,
+                                      t_weight, dilation, t_states, t_source, t_destination, t_gated, t_normalized,
+                                      nullptr, nullptr, nullptr, 0.0F, nullptr, tail);
+        } else {
+            ops::ple_gate(t_key, t_value, t_residual, t_key_norm, t_query_norm, t_conv_norm, streams, eps, t_gated,
+                          t_normalized, nullptr);
+            if (tail) {
+                for (int i = 0; i < 2; ++i) {
+                    const int n = i ? tail : width;
+                    auto residual_row = t_residual.slice(1, i * width, n);
+                    ops::ple_conv_inject(t_gated.slice(1, i * width, n), t_normalized.slice(1, i * width, n),
+                                         t_weight, dilation, t_states, t_source.slice(0, i, 1), Tensor{},
+                                         residual_row, nullptr);
+                }
+            } else {
+                ops::ple_conv_inject(t_gated, t_normalized, t_weight, dilation, t_states, t_source, t_destination,
+                                     t_residual, nullptr);
+            }
+        }
+        cuda_synchronize();
+    };
+    const auto fresh_residual = [&] {
+        GuardedDeviceBuffer buffer(residual.size() * 2);
+        buffer.copy_from_host(residual.data(), residual.size() * 2);
+        return buffer;
+    };
+    const auto fresh_states = [&] {
+        GuardedDeviceBuffer buffer(states.size() * 2);
+        buffer.copy_from_host(states.data(), states.size() * 2);
+        return buffer;
+    };
+    const auto fresh_scratch = [&] {
+        GuardedDeviceBuffer buffer(W * columns * 2);
+        buffer.fill(0xFF);
+        return buffer;
+    };
+
+    auto res_composed = fresh_residual(), states_composed = fresh_states(), gated_composed = fresh_scratch(),
+         normalized_composed = fresh_scratch();
+    launch(false, res_composed, states_composed, gated_composed, normalized_composed);
+
+    auto res_fused = fresh_residual(), states_fused = fresh_states(), gated_fused = fresh_scratch(),
+         normalized_fused = fresh_scratch();
+    launch(true, res_fused, states_fused, gated_fused, normalized_fused);
+
+    g_failures += verify_exact((label + " residual == composed").c_str(),
+                               from_device<std::uint16_t>(res_fused.data(), residual.size()),
+                               from_device<std::uint16_t>(res_composed.data(), residual.size()));
+    g_failures += verify_exact((label + " states == composed").c_str(),
+                               from_device<std::uint16_t>(states_fused.data(), states.size()),
+                               from_device<std::uint16_t>(states_composed.data(), states.size()));
+
+    if (record) {
+        g_failures += verify_exact((label + " normalized records").c_str(),
+                                   from_device<std::uint16_t>(normalized_fused.data(), residual.size()),
+                                   from_device<std::uint16_t>(normalized_composed.data(), residual.size()));
+    }
+    const bool expect_fused = !record && width == 1 && hidden % 8 == 0 && span >= 1 && span <= 16;
+    const auto untouched = [](GuardedDeviceBuffer& buffer, std::size_t count) {
+        const auto words = from_device<std::uint16_t>(buffer.data(), count);
+        return std::all_of(words.begin(), words.end(), [](std::uint16_t w) { return w == 0xFFFFU; });
+    };
+    if (!record) { expect(untouched(gated_fused, W * columns) == expect_fused,
+           label + (expect_fused ? " keeps gated unwritten (fused route)" : " writes gated (composed fallback)")); }
+    expect(untouched(normalized_fused, W * columns) == expect_fused, label + " normalized matches the route");
+    g_failures += gated_fused.verify_guards(label + " gated");
+    g_failures += normalized_fused.verify_guards(label + " normalized");
+    g_failures += states_fused.verify_guards(label + " states");
+    g_failures += res_fused.verify_guards(label + " residual");
+
+    // End-to-end FP64 oracle: the gate in FP64, each output rounded once to BF16, the convolution
+    // over those rounded values, the residual updated once.
+    std::vector<std::uint16_t> gated_bits(W * columns), normalized_bits(W * columns);
+    for (int t = 0; t < columns; ++t) {
+        for (int s = 0; s < streams; ++s) {
+            const std::size_t base = static_cast<std::size_t>(t) * W + static_cast<std::size_t>(s) * hidden;
+            double key_sq = 0, query_sq = 0;
+            for (int d = 0; d < hidden; ++d) {
+                key_sq += std::pow(bf16_value(key[base + d]), 2);
+                query_sq += std::pow(bf16_value(residual[base + d]), 2);
+            }
+            const double key_inv   = 1.0 / std::sqrt(key_sq / hidden + eps);
+            const double query_inv = 1.0 / std::sqrt(query_sq / hidden + eps);
+            double dot = 0;
+            for (int d = 0; d < hidden; ++d) {
+                const std::size_t c = static_cast<std::size_t>(s) * hidden + d;
+                dot += bf16_value(key[base + d]) * key_inv * (1.0 + bf16_value(key_norm_bits[c])) *
+                       bf16_value(residual[base + d]) * query_inv * (1.0 + bf16_value(query_norm_bits[c]));
+            }
+            double g = dot / std::sqrt(static_cast<double>(hidden));
+            g        = std::copysign(std::sqrt(std::max(std::abs(g), 1.0e-6)), g);
+            const double gate = 1.0 / (1.0 + std::exp(-g));
+            double gated_sq   = 0;
+            for (int d = 0; d < hidden; ++d) {
+                const double v = gate * bf16_value(value[static_cast<std::size_t>(t) * hidden + d]);
+                gated_bits[base + d] = bf16_of(v);
+                gated_sq += v * v;
+            }
+            const double gated_inv = 1.0 / std::sqrt(gated_sq / hidden + eps);
+            for (int d = 0; d < hidden; ++d) {
+                const std::size_t c = static_cast<std::size_t>(s) * hidden + d;
+                const double v      = gate * bf16_value(value[static_cast<std::size_t>(t) * hidden + d]);
+                normalized_bits[base + d] = bf16_of(v * gated_inv * (1.0 + bf16_value(conv_norm_bits[c])));
+            }
+        }
+    }
+    const auto history = [&](int sequence, int channel, int index) -> double {
+        if (index < span) {
+            return bf16_value(states[(static_cast<std::size_t>(source[sequence]) * span + index) * W + channel]);
+        }
+        return bf16_value(normalized_bits[(static_cast<std::size_t>(sequence) * width + (index - span)) * W + channel]);
+    };
+    std::vector<double> want_residual(residual.size());
+    for (int sequence = 0; sequence < sequences; ++sequence) {
+        for (int local = 0; local < (sequence && tail ? tail : width); ++local) {
+            for (int c = 0; c < static_cast<int>(W); ++c) {
+                double acc = 0;
+                for (int j = 0; j < taps; ++j) {
+                    acc += bf16_value(weight[static_cast<std::size_t>(j) * W + c]) *
+                           history(sequence, c, span + local - (taps - 1 - j) * dilation);
+                }
+                const std::size_t i = (static_cast<std::size_t>(sequence) * width + local) * W + c;
+                want_residual[i] =
+                    bf16_value(residual[i]) + bf16_value(gated_bits[i]) + acc / (1.0 + std::exp(-acc));
+            }
+        }
+    }
+    g_failures += verify_pointwise(label + " residual vs FP64", from_device_bf16(res_fused.data(), residual.size()),
+                                   want_residual, kOneRounding);
+}
+
+void test_conv_tree(int streams, int hidden, int dilation, bool fp32_norms, std::uint32_t seed) {
+    constexpr int kTaps = 4, kSequences = 2, kWidth = 6;
+    const int span      = (kTaps - 1) * dilation;
+    const int columns   = kSequences * kWidth;
+    const int slots     = 4;
+    const std::size_t W = static_cast<std::size_t>(streams) * hidden;
+    const std::string label =
+        "ple_conv_tree S=" + std::to_string(streams) + " H=" + std::to_string(hidden) +
+        " d=" + std::to_string(dilation) + (fp32_norms ? " f32" : " bf16");
+    std::mt19937 rng(seed);
+    const auto key             = random_bf16(W * columns, rng, -2.0F, 2.0F);
+    const auto value           = random_bf16(static_cast<std::size_t>(hidden) * columns, rng, -1.5F, 1.5F);
+    const auto residual        = random_bf16(W * columns, rng, -3.0F, 3.0F);
+    const auto weight          = random_bf16(W * kTaps, rng, -0.8F, 0.8F);
+    const auto states          = random_bf16(static_cast<std::size_t>(W) * span * slots, rng, -2.0F, 2.0F);
+    const auto key_norm_bits   = random_bf16(W, rng, -0.5F, 0.5F);
+    const auto query_norm_bits = random_bf16(W, rng, -0.5F, 0.5F);
+    const auto conv_norm_bits  = random_bf16(W, rng, -0.5F, 0.5F);
+    const auto next_norm_bits  = random_bf16(W, rng, -0.5F, 0.5F);
+    std::vector<std::int32_t> source{1, 3};
+
+    // Row 0: 2-branch root-fork tree: main 0->1->2->3, side 0->4->5. Row 1: sequential chain (tree=0).
+    std::vector<ops::SpeculativeTreeRow> trees(kSequences);
+    std::memset(trees.data(), 0, trees.size() * sizeof(ops::SpeculativeTreeRow));
+    std::fill(std::begin(trees[0].parent), std::end(trees[0].parent), std::int8_t{-1});
+    std::fill(std::begin(trees[1].parent), std::end(trees[1].parent), std::int8_t{-1});
+    trees[0].nodes      = kWidth;
+    trees[0].main_depth = 3;
+    trees[0].paths      = 2;
+    trees[0].tree       = 1;
+    trees[0].parent[1]  = 0;
+    trees[0].parent[2]  = 1;
+    trees[0].parent[3]  = 2;
+    trees[0].parent[4]  = 0;
+    trees[0].parent[5]  = 4;
+    trees[1].nodes      = kWidth;
+    trees[1].main_depth = kWidth - 1;
+    trees[1].paths      = 1;
+    trees[1].tree       = 0;
+
+    const auto as_float = [](const std::vector<std::uint16_t>& v) {
+        std::vector<float> f(v.size());
+        for (std::size_t i = 0; i < v.size(); ++i) { f[i] = bf16_to_f32(v[i]); }
+        return f;
+    };
+    const DType norm_type = fp32_norms ? DType::FP32 : DType::BF16;
+    DeviceBuffer d_key = to_device(key), d_value = to_device(value), d_weight = to_device(weight);
+    DeviceBuffer d_source = to_device(source), d_trees = to_device(trees);
+    DeviceBuffer d_key_norm   = fp32_norms ? to_device(as_float(key_norm_bits)) : to_device(key_norm_bits);
+    DeviceBuffer d_query_norm = fp32_norms ? to_device(as_float(query_norm_bits)) : to_device(query_norm_bits);
+    DeviceBuffer d_conv_norm  = fp32_norms ? to_device(as_float(conv_norm_bits)) : to_device(conv_norm_bits);
+    DeviceBuffer d_next_norm  = fp32_norms ? to_device(as_float(next_norm_bits)) : to_device(next_norm_bits);
+
+    GuardedDeviceBuffer d_res(residual.size() * 2), d_states(states.size() * 2), d_gated(W * columns * 2),
+        d_normalized(W * columns * 2), d_next_out(W * columns * 2);
+    d_res.copy_from_host(residual.data(), residual.size() * 2);
+    d_states.copy_from_host(states.data(), states.size() * 2);
+    d_gated.fill(0xFF);
+    d_normalized.fill(0xFF);
+    d_next_out.fill(0xFF);
+
+    const auto W32 = static_cast<std::int32_t>(W);
+    Tensor t_key(d_key.p, DType::BF16, {W32, columns});
+    Tensor t_value(d_value.p, DType::BF16, {static_cast<std::int32_t>(hidden), columns});
+    Tensor t_residual(d_res.data(), DType::BF16, {W32, columns});
+    Tensor t_key_norm(d_key_norm.p, norm_type, {W32});
+    Tensor t_query_norm(d_query_norm.p, norm_type, {W32});
+    Tensor t_conv_norm(d_conv_norm.p, norm_type, {W32});
+    Tensor t_next_norm(d_next_norm.p, norm_type, {W32});
+    Tensor t_next_out(d_next_out.data(), DType::BF16, {W32, columns});
+    Tensor t_weight(d_weight.p, DType::BF16, {W32, kTaps});
+    Tensor t_states(d_states.data(), DType::BF16, {W32, span, slots});
+    Tensor t_source(d_source.p, DType::I32, {kSequences});
+    Tensor t_trees(d_trees.p, DType::I32, {ops::kSpeculativeTreeRowWords, kSequences});
+    Tensor t_gated(d_gated.data(), DType::BF16, {W32, columns});
+    Tensor t_normalized(d_normalized.data(), DType::BF16, {W32, columns});
+    ops::ple_gate_conv_inject(t_key, t_value, t_residual, t_key_norm, t_query_norm, t_conv_norm, streams, 1.0e-6F,
+                              t_weight, dilation, t_states, t_source, Tensor{}, t_gated, t_normalized, nullptr,
+                              &t_next_norm, &t_next_out, 1.0e-6F, &t_trees);
+    cuda_synchronize();
+
+    g_failures += verify_exact((label + " states unchanged").c_str(),
+                               from_device<std::uint16_t>(d_states.data(), states.size()), states);
+
+    const auto gated_host = from_device<std::uint16_t>(d_gated.data(), W * columns);
+    const auto norm_host  = from_device<std::uint16_t>(d_normalized.data(), W * columns);
+    const auto ancestor = [&](int sequence, int local, int lag) -> int {
+        if (lag == 0) { return local; }
+        if (trees[sequence].tree == 0) { return local - lag; }
+        int col = local, steps = 0;
+        while (steps < lag && col > 0) {
+            col = trees[sequence].parent[col];
+            ++steps;
+        }
+        return steps == lag ? col : -(lag - steps);
+    };
+    std::vector<double> want_residual(residual.size()), want_next(residual.size());
+    for (int sequence = 0; sequence < kSequences; ++sequence) {
+        for (int local = 0; local < kWidth; ++local) {
+            const std::size_t col = static_cast<std::size_t>(sequence) * kWidth + local;
+            for (std::size_t c = 0; c < W; ++c) {
+                double acc = 0.0;
+                for (int j = 0; j < kTaps; ++j) {
+                    const int src = ancestor(sequence, local, (kTaps - 1 - j) * dilation);
+                    const double x =
+                        src >= 0
+                            ? bf16_value(norm_host[(static_cast<std::size_t>(sequence) * kWidth + src) * W + c])
+                            : bf16_value(
+                                  states[(static_cast<std::size_t>(source[sequence]) * span + (span + src)) * W + c]);
+                    acc += bf16_value(weight[static_cast<std::size_t>(j) * W + c]) * x;
+                }
+                const std::size_t i = col * W + c;
+                want_residual[i] = bf16_value(residual[i]) + bf16_value(gated_host[i]) + acc / (1.0 + std::exp(-acc));
+            }
+            for (int s = 0; s < streams; ++s) {
+                double sq = 0.0;
+                const std::size_t base = col * W + static_cast<std::size_t>(s) * hidden;
+                for (int d = 0; d < hidden; ++d) {
+                    const double r_val = bf16_value(bf16_of(want_residual[base + d]));
+                    sq += r_val * r_val;
+                }
+                const double inv = 1.0 / std::sqrt(sq / hidden + 1.0e-6);
+                for (int d = 0; d < hidden; ++d) {
+                    const std::size_t ch = static_cast<std::size_t>(s) * hidden + d;
+                    const double nw = fp32_norms ? static_cast<double>(bf16_to_f32(next_norm_bits[ch]))
+                                                 : bf16_value(next_norm_bits[ch]);
+                    want_next[base + d] = bf16_value(bf16_of(want_residual[base + d])) * inv * (1.0 + nw);
+                }
+            }
+        }
+    }
+    g_failures +=
+        verify_pointwise(label + " residual vs FP64", from_device_bf16(d_res.data(), residual.size()), want_residual,
+                         kOneRounding);
+    g_failures +=
+        verify_pointwise(label + " next_norm vs FP64", from_device_bf16(d_next_out.data(), residual.size()), want_next,
+                         kOneRounding);
+}
+
+} // namespace
+
+INFERNIX_OP_TEST(ple) {
+    if (cuda_unavailable()) {
+        std::printf("SKIP: no usable CUDA device\n");
+        return 77;
+    }
+    try {
+        // Qwen3.8-Flash-Next's n-gram rows: 16 heads of 160 (embed 2,560); decode, verification and a
+        // prefill chunk, plus a small odd geometry.
+        test_cached_embed(32, 1, false);
+        test_cached_embed(32, 16, false);
+        test_cached_embed(16, 1, true);
+        test_cached_embed(16, 11, true);
+        test_cached_embed(16, 1536, true);
+        test_cached_embed(32, 1536, true);
+        test_cached_embed(16, 11, true, true); // 16-byte-only output alignment
+        test_cached_embed(5, 7, true); // partial last CTA
+        test_embed(160, 16, 1, 11);
+        test_embed(160, 16, 5, 12);
+        test_embed(160, 16, 300, 13);
+        test_embed(24, 3, 7, 14);
+        // Four streams of 2,048 and an odd geometry (H not a multiple of the 256-thread block).
+        for (const int columns : {1, 4, 33}) { test_gate(4, 2048, columns, 100U + columns); }
+        test_gate(2, 300, 5, 150);
+        test_gate(3, 1000, 2, 151);
+        // Qwen3.8-Flash-Next's gate geometry (four streams of 2,560: the 8-element vector path at
+        // decode and at a chunk) and a hidden past the cached-slice limit (the scalar walk).
+        for (const int columns : {1, 33}) { test_gate(4, 2560, columns, 160U + columns); }
+        test_gate(2, 9000, 1, 165);
+        // Dilation is the n-gram size (3); widths shorter and longer than the span, a sequence per
+        // row, the in-place, moved and verification (no destination) state updates.
+        for (const bool distinct : {false, true}) {
+            test_conv(4 * 2048, 4, 3, 1, 1, true, distinct, 200U + distinct);
+            test_conv(4 * 2048, 4, 3, 2, 5, true, distinct, 210U + distinct);
+            test_conv(4 * 2048, 4, 3, 1, 40, true, distinct, 220U + distinct);
+        }
+        test_conv(4 * 2048, 4, 3, 3, 4, false, false, 230U);
+        test_conv(300, 2, 2, 2, 3, true, false, 240U);
+        test_conv(300, 5, 1, 1, 9, true, true, 241U);
+        // A decode column (width 1) folds the history shift into the convolution; a history past
+        // the folded limit keeps the separate shift, and another dilation checks the tap mapping.
+        test_conv(300, 3, 4, 2, 1, true, false, 242U);
+        test_conv(300, 6, 4, 2, 1, true, true, 243U);
+        // ple_gate_conv_inject: Qwen3.8-Flash-Next's decode geometry (four streams of 2,560, four
+        // taps, dilation 3: span 9) in place and moved, with BF16 and FP32 norms, and two
+        // sequences; the folded span edge (16); and the composed fallbacks (a past-limit span, an
+        // unaligned hidden, a chunk wider than one column).
+        test_gate_conv(4, 2560, 4, 3, 1, 1, false, false, 300U);
+        test_gate_conv(4, 2560, 4, 3, 1, 1, true, false, 301U);
+        test_gate_conv(4, 2560, 4, 3, 1, 1, false, true, 302U);
+        test_gate_conv(4, 2560, 4, 3, 2, 1, true, false, 303U);
+        test_gate_conv(4, 2048, 5, 4, 1, 1, false, false, 304U);
+        test_gate_conv(4, 2048, 6, 4, 1, 1, false, false, 305U);
+        test_gate_conv(2, 300, 4, 3, 2, 1, false, false, 306U);
+        test_gate_conv(4, 2048, 4, 3, 2, 2, false, true, 307U);
+        for (const int width : {1, 2, 3, 5, 7, 8}) {
+            test_gate_conv(4, 2048, 4, 3, 2, width, false, false, 310U + width, true);
+            if (width < 8) { test_gate_conv(4, 2048, 4, 3, 2, 8, false, false, 350U + width, true, width); }
+            test_gate_conv(4, 2048, 4, 3, 1, width, false, true, 330U + width, true);
+        }
+        test_conv_tree(4, 2560, 3, true, 400U);
+        test_conv_tree(4, 2560, 1, false, 401U);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "FAIL: %s\n", e.what());
+        return 1;
+    }
+    if (g_failures != 0) {
+        std::fprintf(stderr, "%d ple check(s) failed\n", g_failures);
+        return 1;
+    }
+    std::printf("all ple checks passed\n");
+    return 0;
+}

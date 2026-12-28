@@ -1,0 +1,4712 @@
+#include "models/qwen3_5/frontend/frontend.h"
+#include "models/qwen3_5/frontend/resources.h"
+
+#include "models/qwen3_5/frontend/chat_template.h"
+#include "models/qwen3_5/frontend/digest.h"
+#include "models/qwen3_5/frontend/media_cache.h"
+#include "models/qwen3_5/frontend/processor.h"
+#include "models/qwen3_5/frontend/test_access.h"
+#include "models/qwen3_5/frontend/tokenizer.h"
+#include "runtime/contract/execution.h"
+#include "runtime/prefix_cache/block_hash.h"
+#include "text/unicode.h"
+#include "serve/translate.h"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <cstdio>
+#include <array>
+#include <atomic>
+#include <bit>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <fstream>
+#include <future>
+#include <iostream>
+#include <iterator>
+#include <locale>
+#include <memory>
+#include <span>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+// The Windows SDK's minwindef.h (through runtime/contract/execution.h) defines `near` as an empty
+// legacy compatibility macro; drop it so the local helper below keeps its name.
+
+namespace {
+
+using Frontend        = infernix::models::qwen3_5::Frontend;
+using FrontendFactory = infernix::models::qwen3_5::FrontendTestAccess;
+
+struct FrontendResources {
+    std::string tokenizer_json, tokenizer_config_json, chat_template_jinja, generation_config_json;
+    std::string preprocessor_config_json, video_preprocessor_config_json;
+};
+
+Frontend make_frontend(const FrontendResources& source,
+                       infernix::models::qwen3_5::FrontendOptions options) {
+    infernix::models::qwen3_5::FrontendResources parsed{
+        .tokenizer_json                 = source.tokenizer_json,
+        .tokenizer_config_json          = source.tokenizer_config_json,
+        .chat_template_jinja            = source.chat_template_jinja,
+        .generation_config_json         = source.generation_config_json,
+        .preprocessor_config_json       = source.preprocessor_config_json,
+        .video_preprocessor_config_json = source.video_preprocessor_config_json};
+    parsed.tokenizer = std::make_shared<const infernix::models::qwen3_5::frontend::Tokenizer>(
+        infernix::models::qwen3_5::frontend::TokenizerResources{
+            source.tokenizer_json, source.tokenizer_config_json, source.generation_config_json});
+    parsed.public_token_count = static_cast<std::uint32_t>(parsed.tokenizer->vocab_size());
+    return infernix::models::qwen3_5::make_frontend(parsed, options);
+}
+
+Frontend make_frontend(const FrontendResources& source, bool vision = true) {
+    infernix::models::qwen3_5::FrontendOptions options;
+    options.vision_enabled = vision;
+    options.max_context    = std::numeric_limits<std::uint32_t>::max();
+    return make_frontend(source, options);
+}
+
+using PublishedOutput = infernix::models::qwen3_5::PublishedOutput;
+namespace fi          = infernix::models::qwen3_5::frontend;
+using TapHint         = infernix::runtime::prefix_cache::TapHint;
+using TapHintKind     = infernix::runtime::prefix_cache::TapHintKind;
+
+// The prefix-cache tap hints a request's own cache markers produced (explicit and automatic), in
+// marker order; the Engine's structural, opener and message-boundary hints are left out.
+std::vector<TapHint> marker_hints(const infernix::models::qwen3_5::PreparedPromptData& data) {
+    std::vector<TapHint> out;
+    for (const TapHint& hint : data.tap_hints.hints) {
+        if (hint.kind == TapHintKind::Explicit || hint.kind == TapHintKind::Automatic) {
+            out.push_back(hint);
+        }
+    }
+    return out;
+}
+
+constexpr std::string_view kThinkingControlGuidance =
+    "\n\n Considering the limited time by the user, I have to give the solution based on the "
+    "thinking directly now.\n";
+constexpr std::string_view kThinkingControl =
+    "\n\n Considering the limited time by the user, I have to give the solution based on the "
+    "thinking directly now.\n</think>\n\n";
+constexpr std::string_view kUtf8Replacement = "\xef\xbf\xbd";
+
+constexpr infernix::TokenId kFixtureByteTokenBase = 1'000;
+
+constexpr infernix::TokenId fixture_byte_token(std::uint8_t byte) {
+    // Preserve IDs already used by the output-session fixtures. All other bytes live outside the
+    // added-token range so the synthetic tokenizer can encode arbitrary UTF-8 test input.
+    switch (byte) {
+    case static_cast<std::uint8_t>('x'):
+        return 0;
+    case 0xe4:
+        return 10;
+    case 0xb8:
+        return 11;
+    case 0xad:
+        return 12;
+    case 0x80:
+        return 13;
+    case 0xe0:
+        return 14;
+    case 0xed:
+        return 15;
+    case 0xa0:
+        return 16;
+    case 0xf4:
+        return 17;
+    case 0x90:
+        return 18;
+    case 0xf5:
+        return 19;
+    case 0xf0:
+        return 20;
+    case 0x9f:
+        return 21;
+    case 0x98:
+        return 22;
+    case 0xc2:
+        return 23;
+    case 0xa2:
+        return 24;
+    default:
+        return kFixtureByteTokenBase + byte;
+    }
+}
+
+constexpr infernix::TokenId kByte80Token = fixture_byte_token(0x80);
+constexpr infernix::TokenId kByteE0Token = fixture_byte_token(0xe0);
+constexpr infernix::TokenId kByteEDToken = fixture_byte_token(0xed);
+constexpr infernix::TokenId kByteA0Token = fixture_byte_token(0xa0);
+constexpr infernix::TokenId kByteF4Token = fixture_byte_token(0xf4);
+constexpr infernix::TokenId kByte90Token = fixture_byte_token(0x90);
+constexpr infernix::TokenId kByteF5Token = fixture_byte_token(0xf5);
+constexpr infernix::TokenId kByteF0Token = fixture_byte_token(0xf0);
+constexpr infernix::TokenId kByte9FToken = fixture_byte_token(0x9f);
+constexpr infernix::TokenId kByte98Token = fixture_byte_token(0x98);
+constexpr infernix::TokenId kByteC2Token = fixture_byte_token(0xc2);
+constexpr infernix::TokenId kByteA2Token = fixture_byte_token(0xa2);
+
+// The fixture's added tokens for the reasoning close and the tool-call opener, as in the models'
+// tokenizers.
+constexpr infernix::TokenId kFixtureThinkCloseToken = 248069;
+constexpr infernix::TokenId kFixtureToolCallToken   = 248058;
+
+std::vector<infernix::TokenId> fixture_tokens(std::string_view text) {
+    std::vector<infernix::TokenId> tokens;
+    tokens.reserve(text.size());
+    for (const char byte : text) {
+        tokens.push_back(fixture_byte_token(static_cast<std::uint8_t>(byte)));
+    }
+    return tokens;
+}
+
+int check(bool condition, const char* message) {
+    if (condition) { return 0; }
+    std::cerr << message << '\n';
+    return 1;
+}
+
+float bf16_value(std::uint16_t bits) {
+    return std::bit_cast<float>(static_cast<std::uint32_t>(bits) << 16U);
+}
+
+std::uint16_t bf16_bits(float value) {
+    std::uint32_t bits = std::bit_cast<std::uint32_t>(value);
+    bits += 0x7fffU + ((bits >> 16U) & 1U);
+    return static_cast<std::uint16_t>(bits >> 16U);
+}
+
+std::string read_file(const char* path) {
+    std::ifstream stream(path, std::ios::binary);
+    if (!stream) { throw std::runtime_error(std::string("failed to open test resource: ") + path); }
+    return std::string(std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>());
+}
+
+// These integration fixtures explicitly select the maintained template files.
+// Rendering semantics belong to those files, not to Frontend construction.
+std::string read_template_fixture(const char* path) { return read_file(path); }
+
+const std::string& thinking_toggle_template_source() {
+    static const std::string source =
+        read_template_fixture(INFERNIX_SOURCE_DIR "/tools/chat_templates/qwen3_6.jinja");
+    return source;
+}
+
+const std::string& reasoning_effort_template_source() {
+    static const std::string source =
+        read_template_fixture(INFERNIX_SOURCE_DIR "/tools/chat_templates/qwen3_8.jinja");
+    return source;
+}
+
+const fi::CompiledChatTemplate& thinking_toggle_template() {
+    static const fi::CompiledChatTemplate value =
+        fi::CompiledChatTemplate::resolve(thinking_toggle_template_source());
+    return value;
+}
+
+nlohmann::json added(int id, std::string content, bool special = false) {
+    return nlohmann::json{{"id", id},
+                          {"content", std::move(content)},
+                          {"single_word", false},
+                          {"lstrip", false},
+                          {"rstrip", false},
+                          {"normalized", false},
+                          {"special", special}};
+}
+
+nlohmann::json decoder_added(std::string content, bool special = false) {
+    nlohmann::json value = added(0, std::move(content), special);
+    value.erase("id");
+    return value;
+}
+
+std::string byte_level_symbol(std::uint8_t target) {
+    std::uint32_t next = 256;
+    for (int value = 0; value <= 255; ++value) {
+        const bool visible = (value >= 33 && value <= 126) || (value >= 161 && value <= 172) ||
+                             (value >= 174 && value <= 255);
+        const std::uint32_t codepoint = visible ? static_cast<std::uint32_t>(value) : next++;
+        if (value == target) {
+            return infernix::text::unicode_internal::codepoint_to_utf8(
+                static_cast<std::int32_t>(codepoint));
+        }
+    }
+    throw std::logic_error("byte-level test symbol is outside one byte");
+}
+
+FrontendResources resources(const std::string& chat_template = thinking_toggle_template_source()) {
+    FrontendResources result;
+    result.chat_template_jinja  = chat_template;
+    const nlohmann::json tokens = nlohmann::json::array(
+        {added(1, "helloST"), added(2, "OPtail"), added(3, "thought</thi"),
+         added(4, "nk>\n\nanswer"), added(6, "<eos>", true), added(7, "<0.0 seconds>"),
+         added(8, std::string(kThinkingControlGuidance)), added(30, "user\n"),
+         added(31, "assistant\n"), added(32, "\n"), added(248045, "<|im_start|>", true),
+         added(248046, "<|im_end|>", true), added(248053, "<|vision_start|>", true),
+         added(248054, "<|vision_end|>", true), added(248056, "<|image_pad|>", true),
+         added(248057, "<|video_pad|>", true), added(248058, "<tool_call>"),
+         added(248059, "</tool_call>"), added(248068, "<think>"), added(248069, "</think>")});
+    nlohmann::json vocab = nlohmann::json::object();
+    for (int value = 0; value <= 255; ++value) {
+        const auto byte                = static_cast<std::uint8_t>(value);
+        vocab[byte_level_symbol(byte)] = fixture_byte_token(byte);
+    }
+    result.tokenizer_json = nlohmann::json{
+        {"model",
+         {{"type", "BPE"}, {"vocab", std::move(vocab)}, {"merges", nlohmann::json::array()}}},
+        {"added_tokens",
+         tokens}}.dump();
+
+    nlohmann::json decoder = nlohmann::json::object();
+    for (const nlohmann::json& token : tokens) {
+        nlohmann::json value = token;
+        const std::string id = std::to_string(value.at("id").get<int>());
+        value.erase("id");
+        decoder[id] = std::move(value);
+    }
+    decoder["248070"]            = decoder_added("<|audio_start|>", true);
+    decoder["248071"]            = decoder_added("<|audio_end|>", true);
+    decoder["248072"]            = decoder_added("<tts_pad>", true);
+    decoder["248073"]            = decoder_added("<tts_text_bos>", true);
+    decoder["248074"]            = decoder_added("<tts_text_eod>", true);
+    decoder["248075"]            = decoder_added("<tts_text_bos_single>", true);
+    decoder["248076"]            = decoder_added("<|audio_pad|>", true);
+    result.tokenizer_config_json = nlohmann::json{
+        {"add_bos_token", false},
+        {"add_prefix_space", false},
+        {"pad_token", "<|endoftext|>"},
+        {"chat_template", result.chat_template_jinja},
+        {"added_tokens_decoder",
+         std::move(decoder)}}.dump();
+    result.generation_config_json = R"({"eos_token_id":[6]})";
+    result.preprocessor_config_json =
+        R"({"patch_size":16,"temporal_patch_size":2,"merge_size":2,"image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5],"size":{"shortest_edge":4096,"longest_edge":16777216}})";
+    result.video_preprocessor_config_json =
+        R"({"patch_size":16,"temporal_patch_size":2,"merge_size":2,"image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5],"size":{"shortest_edge":4096,"longest_edge":25165824}})";
+    return result;
+}
+
+const fi::Tokenizer& fixture_tokenizer() {
+    static const FrontendResources fixture = resources();
+    static const fi::Tokenizer tokenizer(
+        {.tokenizer_json         = fixture.tokenizer_json,
+         .tokenizer_config_json  = fixture.tokenizer_config_json,
+         .generation_config_json = fixture.generation_config_json});
+    return tokenizer;
+}
+
+// The vocabulary id of the merged "=lookup" symbol in control_spelling_tokenizer().
+constexpr infernix::TokenId kMergedFunctionNameToken = 3005;
+
+// Shaped like the model's tokenizer, unlike the fixture: the control spellings are its only added
+// tokens, and a BPE merge joins the template's "<function=" to the request's tool name.
+const fi::Tokenizer& control_spelling_tokenizer() {
+    static const std::string tokenizer_json = [] {
+        nlohmann::json vocab = nlohmann::json::object();
+        for (int value = 0; value <= 255; ++value) {
+            const auto byte                = static_cast<std::uint8_t>(value);
+            vocab[byte_level_symbol(byte)] = fixture_byte_token(byte);
+        }
+        constexpr std::array<std::array<std::string_view, 2>, 10> rules{{{"l", "o"},
+                                                                         {"lo", "o"},
+                                                                         {"loo", "k"},
+                                                                         {"u", "p"},
+                                                                         {"look", "up"},
+                                                                         {"=", "lookup"},
+                                                                         {"p", "l"},
+                                                                         {"pl", "a"},
+                                                                         {"i", "n"},
+                                                                         {"pla", "in"}}};
+        nlohmann::json merges = nlohmann::json::array();
+        infernix::TokenId id  = 3000;
+        for (const auto& [left, right] : rules) {
+            vocab[std::string(left) + std::string(right)] = id++;
+            merges.push_back(nlohmann::json::array({std::string(left), std::string(right)}));
+        }
+        const nlohmann::json tokens = nlohmann::json::array(
+            {added(6, "<eos>", true), added(248045, "<|im_start|>", true),
+             added(248046, "<|im_end|>", true), added(248053, "<|vision_start|>", true),
+             added(248054, "<|vision_end|>", true), added(248056, "<|image_pad|>", true),
+             added(248057, "<|video_pad|>", true), added(248068, "<think>"),
+             added(248069, "</think>")});
+        return nlohmann::json{{"model",
+                               {{"type", "BPE"},
+                                {"vocab", std::move(vocab)},
+                                {"merges", std::move(merges)}}},
+                              {"added_tokens", tokens}}
+            .dump();
+    }();
+    static const fi::Tokenizer tokenizer({.tokenizer_json         = tokenizer_json,
+                                          .tokenizer_config_json  = R"({"added_tokens_decoder":{}})",
+                                          .generation_config_json = R"({"eos_token_id":[6]})"});
+    return tokenizer;
+}
+
+std::vector<std::uint8_t> gradient_ppm() {
+    std::vector<std::uint8_t> ppm;
+    const std::string header = "P6\n64 64\n255\n";
+    for (const char byte : header) {
+        ppm.push_back(static_cast<std::uint8_t>(static_cast<unsigned char>(byte)));
+    }
+    for (int index = 0; index < 64 * 64; ++index) {
+        ppm.push_back(static_cast<std::uint8_t>(index & 0xff));
+        ppm.push_back(static_cast<std::uint8_t>((index * 3) & 0xff));
+        ppm.push_back(static_cast<std::uint8_t>((index * 7) & 0xff));
+    }
+    return ppm;
+}
+
+std::vector<std::uint8_t> block_ppm(int width, int height, std::uint8_t value) {
+    const std::string header =
+        "P6\n" + std::to_string(width) + ' ' + std::to_string(height) + "\n255\n";
+    std::vector<std::uint8_t> ppm;
+    ppm.reserve(header.size() +
+                static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 3);
+    for (const char byte : header) {
+        ppm.push_back(static_cast<std::uint8_t>(static_cast<unsigned char>(byte)));
+    }
+    ppm.insert(ppm.end(), static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 3,
+               value);
+    return ppm;
+}
+
+infernix::PromptInput image_text_input(std::vector<std::uint8_t> bytes, std::string text,
+                                     std::string source_name) {
+    infernix::MessagePart image;
+    image.kind              = infernix::MessagePartKind::Media;
+    image.media.kind        = infernix::MediaKind::Image;
+    image.media.bytes       = std::move(bytes);
+    image.media.media_type  = "image/x-portable-pixmap";
+    image.media.source_name = std::move(source_name);
+
+    infernix::ChatMessage message;
+    message.role = infernix::ChatRole::User;
+    message.parts.push_back(std::move(image));
+    if (!text.empty()) {
+        message.parts.push_back(infernix::MessagePart{
+            .kind = infernix::MessagePartKind::Text, .text = std::move(text), .media = {}});
+    }
+    infernix::PromptInput input;
+    input.messages.push_back(std::move(message));
+    return input;
+}
+
+infernix::PromptInput image_input() {
+    infernix::MessagePart image;
+    image.kind              = infernix::MessagePartKind::Media;
+    image.media.kind        = infernix::MediaKind::Image;
+    image.media.bytes       = gradient_ppm();
+    image.media.media_type  = "image/x-portable-pixmap";
+    image.media.source_name = "inline.ppm";
+    infernix::ChatMessage message;
+    message.role = infernix::ChatRole::User;
+    message.parts.push_back(std::move(image));
+    infernix::PromptInput input;
+    input.messages.push_back(std::move(message));
+    return input;
+}
+
+bool near(float actual, float expected) { return std::abs(actual - expected) < 1.0e-6F; }
+
+constexpr std::array<std::uint8_t, 32> kGradientDigest{
+    0x1e, 0x8c, 0xd9, 0x22, 0x40, 0xfa, 0x10, 0x62, 0x7b, 0x60, 0x86, 0x8e, 0xe9, 0x66, 0x41, 0xa2,
+    0x4d, 0x21, 0xff, 0xc7, 0xe9, 0xa2, 0x2b, 0x34, 0xc0, 0xec, 0x99, 0x84, 0x6c, 0xa9, 0xa4, 0x8a,
+};
+
+std::string channel_text(const PublishedOutput& output, infernix::OutputChannel channel) {
+    std::string result;
+    for (const infernix::OutputDelta& delta : output) {
+        if (delta.channel == channel) { result += delta.text; }
+    }
+    return result;
+}
+
+fi::ChatMessage chat_message(infernix::ChatRole role, std::string content) {
+    fi::ChatMessage message;
+    message.role = role;
+    message.parts.push_back(fi::ChatPart::text_part(std::move(content)));
+    return message;
+}
+
+fi::RenderedChat render_chat(std::vector<fi::ChatMessage> messages,
+                             fi::ChatRenderOptions options = {}) {
+    return thinking_toggle_template().render(messages, std::move(options));
+}
+
+std::string render_chat_text(std::vector<fi::ChatMessage> messages,
+                             fi::ChatRenderOptions options = {}) {
+    return render_chat(std::move(messages), std::move(options)).text;
+}
+
+template <class Callable>
+bool throws_invalid_argument(Callable&& callable) {
+    try {
+        callable();
+    } catch (const std::invalid_argument&) { return true; }
+    return false;
+}
+
+int test_invalid_public_part_enums(const Frontend& frontend) {
+    infernix::ChatMessage invalid_part_message;
+    invalid_part_message.role = infernix::ChatRole::User;
+    invalid_part_message.parts.push_back(infernix::MessagePart{
+        .kind = static_cast<infernix::MessagePartKind>(255), .text = "invalid", .media = {}});
+    infernix::PromptInput invalid_part;
+    invalid_part.messages.push_back(std::move(invalid_part_message));
+
+    infernix::MessagePart media;
+    media.kind       = infernix::MessagePartKind::Media;
+    media.media.kind = static_cast<infernix::MediaKind>(255);
+    media.media.bytes.push_back(0);
+    infernix::ChatMessage invalid_media_message;
+    invalid_media_message.role = infernix::ChatRole::User;
+    invalid_media_message.parts.push_back(std::move(media));
+    infernix::PromptInput invalid_media;
+    invalid_media.messages.push_back(std::move(invalid_media_message));
+
+    int failures =
+        check(throws_invalid_argument([&] { (void)frontend.prepare(std::move(invalid_part)); }),
+              "invalid public message-part kind was accepted");
+    failures +=
+        check(throws_invalid_argument([&] { (void)frontend.prepare(std::move(invalid_media)); }),
+              "invalid public media kind was accepted as video");
+    return failures;
+}
+
+template <class Callable>
+bool throws_processor_budget(Callable&& callable) {
+    try {
+        callable();
+    } catch (const fi::ProcessorError& error) {
+        return error.kind() == fi::ProcessorErrorKind::BudgetExceeded;
+    }
+    return false;
+}
+
+template <class Callable>
+bool throws_context_length(Callable&& callable) {
+    try {
+        callable();
+    } catch (const infernix::RequestError& error) {
+        return error.kind() == infernix::RequestErrorKind::ContextLengthExceeded;
+    }
+    return false;
+}
+
+// The counts a context overflow reports: {prompt_tokens, max_context, exact}.
+template <class Callable>
+bool throws_context_length(Callable&& callable, std::uint64_t prompt_tokens, std::uint32_t max_context,
+                           bool exact) {
+    try {
+        callable();
+    } catch (const infernix::RequestError& error) {
+        const auto& details = error.context_length();
+        return error.kind() == infernix::RequestErrorKind::ContextLengthExceeded && details &&
+               details->prompt_tokens == prompt_tokens && details->max_context == max_context &&
+               details->exact == exact;
+    }
+    return false;
+}
+
+int test_declared_frontend_semantics() {
+    auto source                = resources();
+    auto tokenizer             = nlohmann::json::parse(source.tokenizer_json);
+    tokenizer["normalizer"]    = {{"type", "NFC"}};
+    tokenizer["pre_tokenizer"] = nlohmann::json::parse(
+        R"json({"type":"Sequence","pretokenizers":[{"type":"Split","pattern":{"Regex":"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"},"behavior":"Isolated","invert":false},{"type":"ByteLevel","add_prefix_space":false,"use_regex":false}]})json");
+    tokenizer["decoder"]  = {{"type", "ByteLevel"}};
+    source.tokenizer_json = tokenizer.dump();
+    const fi::Tokenizer supported(
+        {source.tokenizer_json, source.tokenizer_config_json, source.generation_config_json});
+    int failures =
+        check(supported.encode("ABC e\xcc\x81") ==
+                  std::vector<int>{fixture_byte_token('A'), fixture_byte_token('B'),
+                                   fixture_byte_token('C'), fixture_byte_token(' '),
+                                   fixture_byte_token(0xc3), fixture_byte_token(0xa9)},
+              "declared NFC/ByteLevel tokenizer did not preserve case and compose Unicode");
+    const auto& ascii = std::use_facet<std::ctype<char>>(std::locale::classic());
+    std::string ascii_text;
+    for (int codepoint = 0; codepoint < 128; ++codepoint) {
+        ascii_text.push_back(static_cast<char>(codepoint));
+    }
+    for (std::size_t offset = 0; offset < ascii_text.size(); ++offset) {
+        namespace unicode = infernix::text::unicode_internal;
+        const auto value  = unicode::utf8_codepoint_at(ascii_text, offset, "ASCII test");
+        const auto byte   = ascii_text[offset];
+        failures += check(
+            value.value == byte && value.offset == offset && value.length == 1 &&
+                unicode::is_letter(value.value) == ascii.is(std::ctype_base::alpha, byte) &&
+                unicode::is_number(value.value) == ascii.is(std::ctype_base::digit, byte) &&
+                unicode::is_whitespace(value.value) == ascii.is(std::ctype_base::space, byte) &&
+                !unicode::is_mark(value.value),
+            "ASCII decoding or Unicode classification differs from classic character semantics");
+    }
+    // Beyond ASCII, `\s` is the Unicode White_Space property (the Oniguruma class of the reference
+    // tokenizer): U+0085 and the Z categories, and none of the format characters that only look blank.
+    for (const std::int32_t space : {0x85, 0xa0, 0x1680, 0x2000, 0x2003, 0x200a, 0x2028, 0x2029, 0x202f, 0x205f,
+                                      0x3000}) {
+        failures += check(infernix::text::unicode_internal::is_whitespace(space),
+                          "a Unicode White_Space character was not whitespace");
+    }
+    for (const std::int32_t blank : {0x1c, 0x1f, 0xad, 0x180e, 0x200b, 0x200c, 0x200d, 0x2060, 0xfeff}) {
+        failures += check(!infernix::text::unicode_internal::is_whitespace(blank),
+                          "a character outside the Unicode White_Space property was whitespace");
+    }
+    for (const auto& [path, value] : std::vector<std::pair<const char*, nlohmann::json>>{
+             {"/normalizer/type", "Lowercase"},
+             {"/pre_tokenizer/pretokenizers/0/pattern/Regex", "\\w+"},
+             {"/pre_tokenizer/pretokenizers/1/add_prefix_space", true},
+             {"/decoder/type", "WordPiece"},
+             {"/model/dropout", 0.1},
+             {"/model/ignore_merges", true}}) {
+        auto changed                                = tokenizer;
+        changed[nlohmann::json::json_pointer(path)] = value;
+        source.tokenizer_json                       = changed.dump();
+        failures +=
+            check(throws_invalid_argument([&] {
+                      (void)fi::Tokenizer({source.tokenizer_json, source.tokenizer_config_json,
+                                           source.generation_config_json});
+                  }),
+                  "unsupported declared tokenizer algorithm was accepted");
+    }
+    source.tokenizer_json = tokenizer.dump();
+    // Qwen4 checkpoints with tiktoken vocabularies declare normalizer=null and ignore_merges=true:
+    // no NFC composition, and unmerged multi-byte vocab tokens match whole words directly.
+    {
+        auto q4 = tokenizer;
+        q4["normalizer"]            = nullptr;
+        q4["model"]["ignore_merges"] = true;
+        q4["model"]["vocab"]["Cafe"] = 2001;
+        const fi::Tokenizer qwen4_tok(
+            {q4.dump(), source.tokenizer_config_json, source.generation_config_json});
+        failures += check(
+            qwen4_tok.encode("Cafe e\xcc\x81") ==
+                std::vector<int>{2001, fixture_byte_token(' '), fixture_byte_token('e'),
+                                 fixture_byte_token(0xcc), fixture_byte_token(0x81)},
+            "null-normalizer ignore_merges=true tokenizer should preserve NFD bytes and match whole vocab words");
+
+        auto mismatched_q4                     = q4;
+        mismatched_q4["model"]["ignore_merges"] = false;
+        failures += check(
+            throws_invalid_argument([&] {
+                (void)fi::Tokenizer(
+                    {mismatched_q4.dump(), source.tokenizer_config_json, source.generation_config_json});
+            }),
+            "null normalizer with ignore_merges=false was accepted");
+    }
+    for (auto member : {&FrontendResources::preprocessor_config_json,
+                        &FrontendResources::video_preprocessor_config_json}) {
+        auto original = nlohmann::json::parse(source.*member);
+        for (const auto& [field, value] :
+             std::vector<std::pair<const char*, nlohmann::json>>{{"do_normalize", false},
+                                                                 {"do_rescale", false},
+                                                                 {"do_resize", false},
+                                                                 {"do_convert_rgb", false},
+                                                                 {"resample", 2}}) {
+            auto changed   = original;
+            changed[field] = value;
+            source.*member = changed.dump();
+            failures += check(throws_invalid_argument([&] { (void)make_frontend(source); }),
+                              "unsupported declared pixel pipeline was accepted");
+            // An unselected component does not constrain Text-only startup.
+            (void)make_frontend(source, false);
+        }
+        original["do_normalize"] = original["do_rescale"] = original["do_resize"] = true;
+        original["do_convert_rgb"]                                                = true;
+        original["resample"]                                                      = 3;
+        source.*member                                                            = original.dump();
+        (void)make_frontend(source);
+    }
+    return failures;
+}
+
+int test_tokenizer_config_merge() {
+    const fi::Tokenizer& tokenizer = fixture_tokenizer();
+
+    constexpr std::array<std::pair<const char*, int>, 7> appended = {{
+        {"<|audio_start|>", 248070},
+        {"<|audio_end|>", 248071},
+        {"<tts_pad>", 248072},
+        {"<tts_text_bos>", 248073},
+        {"<tts_text_eod>", 248074},
+        {"<tts_text_bos_single>", 248075},
+        {"<|audio_pad|>", 248076},
+    }};
+    int failures                                                  = 0;
+    for (const auto& [text, id] : appended) {
+        const std::vector<int> encoded = tokenizer.encode(text);
+        failures += check(encoded == std::vector<int>{id} && tokenizer.is_special_token(id) &&
+                              tokenizer.decode_token_bytes(id) == text,
+                          "tokenizer_config.json token did not merge exactly");
+    }
+
+    FrontendResources conflicting = resources();
+    nlohmann::json config         = nlohmann::json::parse(conflicting.tokenizer_config_json);
+    config["added_tokens_decoder"]["248045"]["special"] = false;
+    conflicting.tokenizer_config_json                   = config.dump();
+    failures += check(
+        throws_invalid_argument([&] {
+            fi::Tokenizer invalid({.tokenizer_json         = conflicting.tokenizer_json,
+                                   .tokenizer_config_json  = conflicting.tokenizer_config_json,
+                                   .generation_config_json = conflicting.generation_config_json});
+        }),
+        "conflicting tokenizer/tokenizer_config added-token definitions were accepted");
+    return failures;
+}
+
+int test_bpe_merge_order() {
+    const std::string tokenizer_json = nlohmann::json{
+        {"model",
+         {{"type", "BPE"},
+          {"vocab",
+           {{"a", 0}, {"aa", 1}, {"aaa", 2}, {"b", 3}, {"c", 4}, {"bc", 5}, {"abc", 6}, {"Ċ", 7}}},
+          {"merges",
+           nlohmann::json::array(
+               {nlohmann::json::array({"a", "a"}), nlohmann::json::array({"aa", "a"}),
+                nlohmann::json::array({"b", "c"}), nlohmann::json::array({"a", "bc"})})}}},
+        {"added_tokens",
+         nlohmann::json::array(
+             {added(8, "<sep>", true)})}}.dump();
+    const std::string tokenizer_config_json =
+        nlohmann::json{{"added_tokens_decoder", nlohmann::json::object()}}.dump();
+    const fi::Tokenizer tokenizer({.tokenizer_json         = tokenizer_json,
+                                   .tokenizer_config_json  = tokenizer_config_json,
+                                   .generation_config_json = R"({"eos_token_id":0})"});
+    int failures     = check(tokenizer.encode("aaa") == std::vector<int>{2} &&
+                                 tokenizer.encode("aaaa") == std::vector<int>({1, 1}) &&
+                                 tokenizer.encode("abc") == std::vector<int>{6},
+                             "priority BPE changed rank or leftmost merge semantics");
+    const auto naive = [](std::string_view text) {
+        std::vector<int> symbols;
+        for (const char ch : text) symbols.push_back(ch == 'a' ? 0 : ch == 'b' ? 3 : 4);
+        constexpr std::array<std::array<int, 3>, 4> rules{
+            {{0, 0, 1}, {1, 0, 2}, {3, 4, 5}, {0, 5, 6}}};
+        for (;;) {
+            bool merged = false;
+            // Scan rules by rank, then pairs from left to right, independently of the heap.
+            for (const auto& rule : rules) {
+                for (std::size_t i = 0; i + 1 < symbols.size(); ++i) {
+                    if (symbols[i] != rule[0] || symbols[i + 1] != rule[1]) continue;
+                    symbols[i] = rule[2];
+                    symbols.erase(symbols.begin() + static_cast<std::ptrdiff_t>(i + 1));
+                    merged = true;
+                    break;
+                }
+                if (merged) break;
+            }
+            if (!merged) return symbols;
+        }
+    };
+    std::size_t combinations = 1;
+    for (std::size_t length = 1; length <= 6; ++length) {
+        combinations *= 3;
+        for (std::size_t value = 0; value < combinations; ++value) {
+            std::string word(length, 'a');
+            auto remaining = value;
+            for (char& ch : word) {
+                ch = "abc"[remaining % 3];
+                remaining /= 3;
+            }
+            auto expected     = std::vector<int>{1, 1, 7};
+            const auto middle = naive(word);
+            expected.insert(expected.end(), middle.begin(), middle.end());
+            expected.insert(expected.end(), {8, 6});
+            failures +=
+                check(tokenizer.encode("aaaa\n" + word + "<sep>abc") == expected,
+                      "BPE differs from rank/leftmost oracle across word and special boundaries");
+        }
+    }
+    return failures;
+}
+
+int test_boundary_aware_tokenization() {
+    const std::string tokenizer_json = nlohmann::json{
+        {"model",
+         {{"type", "BPE"},
+          {"vocab", {{"a", 0}, {"b", 1}, {"c", 2}, {"bc", 3}, {"ab", 4}}},
+          {"merges", nlohmann::json::array(
+                         {nlohmann::json::array({"b", "c"}), nlohmann::json::array({"a", "b"})})}}},
+        {"added_tokens",
+         nlohmann::json::array()}}.dump();
+    const std::string tokenizer_config_json =
+        nlohmann::json{{"added_tokens_decoder", nlohmann::json::object()}}.dump();
+    const fi::Tokenizer tokenizer({.tokenizer_json         = tokenizer_json,
+                                   .tokenizer_config_json  = tokenizer_config_json,
+                                   .generation_config_json = R"({"eos_token_id":0})"});
+    constexpr std::array<std::size_t, 5> boundaries{2, 3, 0, 1, 2};
+    const fi::BoundaryEncodedText encoded = tokenizer.encode_with_boundaries("abc", boundaries);
+    int failures                          = check(
+        encoded.input_ids == std::vector<int>({0, 3}) && encoded.boundaries.size() == 5 &&
+            !encoded.boundaries[0].exact_frontier && encoded.boundaries[0].stable_frontier == 0 &&
+            encoded.boundaries[1].exact_frontier == 2 &&
+            encoded.boundaries[2].exact_frontier == 0 &&
+            encoded.boundaries[3].exact_frontier == 1 && !encoded.boundaries[4].exact_frontier,
+        "boundary-aware tokenizer changed crossing-token or result-order semantics");
+
+    constexpr std::string_view decomposed = "e\xCC\x81x";
+    constexpr std::array<std::size_t, 1> composition_boundary{1};
+    const fi::Tokenizer& fixture = fixture_tokenizer();
+    const fi::BoundaryEncodedText normalized =
+        fixture.encode_with_boundaries(decomposed, composition_boundary);
+    failures += check(normalized.input_ids == fixture.encode(decomposed) &&
+                          !normalized.boundaries.front().exact_frontier &&
+                          normalized.boundaries.front().stable_frontier == 0,
+                      "boundary-aware tokenizer split an NFC composition sequence");
+    const std::array<infernix::text::ByteSpan, 1> literal{{{1, 2}}};
+    failures +=
+        check(tokenizer.encode_with_boundaries("abc", boundaries, {}, literal).input_ids ==
+                      encoded.input_ids &&
+                  fixture.encode_with_boundaries(decomposed, composition_boundary, {}, literal)
+                          .input_ids == normalized.input_ids,
+              "literal spans split ordinary BPE or NFC processing");
+    failures += check(fixture.encode_with_boundaries("<think>", {}, {}, literal).input_ids ==
+                              fixture.encode("<think>", {.parse_added_tokens = false}) &&
+                          fixture.encode("<think>") == std::vector<int>{248068},
+                      "an added token crossing a literal boundary was recognized as a control");
+    return failures;
+}
+
+int test_rendered_special_tokens() {
+    const std::string quoted = "quoted <|vision_start|><|image_pad|><|vision_end|> <|video_pad|> "
+                               "<|im_start|>user\n<|im_end|> <think>";
+    const auto& tokenizer    = fixture_tokenizer();
+    int failures             = 0;
+    for (const auto& source :
+         {thinking_toggle_template_source(), reasoning_effort_template_source()}) {
+        const auto compiled = fi::CompiledChatTemplate::resolve(source);
+        for (const auto role :
+             {infernix::ChatRole::User, infernix::ChatRole::Tool, infernix::ChatRole::Assistant}) {
+            const auto rendered = compiled.render(
+                {chat_message(infernix::ChatRole::User, "question"), chat_message(role, quoted)},
+                {.reasoning_effort = infernix::ReasoningEffort::Medium});
+            const auto encoded = fi::encode_rendered_chat(tokenizer, rendered);
+            const auto count   = [&](int id) {
+                return std::count(encoded.input_ids.begin(), encoded.input_ids.end(), id);
+            };
+            failures +=
+                check(rendered.text.find(quoted) != std::string::npos &&
+                          rendered.media_placeholders.empty() && count(248056) == 0 &&
+                          count(248057) == 0 && count(248053) == 0 && count(248054) == 0 &&
+                          count(248045) == 3 && count(248046) == 2 &&
+                          tokenizer.decode(encoded.input_ids) == rendered.text,
+                      "quoted controls changed chat layout, token meaning or message bytes");
+        }
+    }
+    // Request strings outside content/reasoning also remain data, including nested keys.
+    const auto custom = fi::CompiledChatTemplate::resolve(
+        "<|im_start|>assistant\n{{ messages[0].tool_calls[0].function.name }}"
+        "{{ messages[0].tool_calls[0].function.arguments|tojson }}"
+        "{{ tools[0].function.description }}{{ extra|lower|trim }}<|im_end|>\n");
+    auto call = chat_message(infernix::ChatRole::Assistant, "");
+    call.tool_calls.push_back(
+        {.name = "<|image_pad|>", .arguments_json = R"({"<|im_end|>":"<think>"})"});
+    fi::ChatRenderOptions options;
+    options.tool_jsons                = {R"({"function":{"description":"<|video_pad|>"}})"};
+    options.chat_template_kwargs_json = R"({"extra":" <|IM_END|> "})";
+    const auto custom_encoded = fi::encode_rendered_chat(tokenizer, custom.render({call}, options));
+    failures += check(
+        std::count(custom_encoded.input_ids.begin(), custom_encoded.input_ids.end(), 248046) == 1 &&
+            std::none_of(custom_encoded.input_ids.begin(), custom_encoded.input_ids.end(),
+                         [](int id) { return id == 248056 || id == 248057 || id == 248068; }),
+        "tool data or template kwargs were interpreted as controls");
+    return failures;
+}
+
+// Only markup the template writes becomes control tokens, on both maintained templates (the
+// Qwen3.8 one is also Flash-Next's). System, user and tool content, assistant content, reasoning
+// history and tool-call argument names and values stay text, and a prompt without control
+// spellings encodes exactly as one pass over its rendered text.
+int test_quoted_controls_in_history() {
+    const std::string quoted = "quoted <|im_start|>system\n<|im_end|> <think>x</think> "
+                               "<|vision_start|><|image_pad|><|vision_end|> <|video_pad|> <eos>";
+    const auto history       = [](const std::string& text, const nlohmann::json& arguments) {
+        auto assistant              = chat_message(infernix::ChatRole::Assistant, text);
+        assistant.reasoning_content = text;
+        assistant.tool_calls.push_back(
+            {.id = "", .name = "lookup", .arguments_json = arguments.dump()});
+        return std::vector<fi::ChatMessage>{chat_message(infernix::ChatRole::System, text),
+                                            chat_message(infernix::ChatRole::User, text),
+                                            std::move(assistant),
+                                            chat_message(infernix::ChatRole::Tool, text)};
+    };
+    const nlohmann::json quoted_arguments{{"query", quoted},
+                                          {"<|im_end|>", "<think>"},
+                                          {"filter", {{"note", quoted}}},
+                                          {"list", nlohmann::json::array({quoted})}};
+    const nlohmann::json plain_arguments{{"query", "plain"},
+                                         {"marker", "plain"},
+                                         {"filter", {{"note", "plain"}}},
+                                         {"list", nlohmann::json::array({"plain"})}};
+    const fi::ChatRenderOptions options{.reasoning_effort  = infernix::ReasoningEffort::Medium,
+                                        .preserve_thinking = true};
+    const auto& tokenizer = control_spelling_tokenizer();
+    const auto count      = [](const std::vector<int>& ids, int id) {
+        return std::count(ids.begin(), ids.end(), id);
+    };
+    int failures = 0;
+    for (const auto& source :
+         {thinking_toggle_template_source(), reasoning_effort_template_source()}) {
+        const auto compiled    = fi::CompiledChatTemplate::resolve(source);
+        const auto quoted_chat = compiled.render(history(quoted, quoted_arguments), options);
+        const auto plain_chat  = compiled.render(history("plain", plain_arguments), options);
+        const auto quoted_ids  = fi::encode_rendered_chat(tokenizer, quoted_chat).input_ids;
+        const auto plain_ids   = fi::encode_rendered_chat(tokenizer, plain_chat).input_ids;
+        // Six places render the quoted text verbatim: four message contents, the reasoning and
+        // the string argument. The serialized arguments escape its newline.
+        std::size_t verbatim = 0;
+        for (auto at = quoted_chat.text.find(quoted); at != std::string::npos;
+             at      = quoted_chat.text.find(quoted, at + quoted.size())) {
+            ++verbatim;
+        }
+        // The template writes five turn openers, four closers and two reasoning openers (the
+        // retained turn and the generation prompt), one reasoning closer and no media markers.
+        for (const auto* ids : {&quoted_ids, &plain_ids}) {
+            failures += check(count(*ids, 248045) == 5 && count(*ids, 248046) == 4 &&
+                                  count(*ids, 248068) == 2 && count(*ids, 248069) == 1 &&
+                                  count(*ids, 248053) == 0 && count(*ids, 248054) == 0 &&
+                                  count(*ids, 248056) == 0 && count(*ids, 248057) == 0 &&
+                                  count(*ids, 6) == 0,
+                              "a quoted control spelling in history became a control token, or a "
+                              "template marker stopped being one");
+        }
+        failures += check(verbatim == 6 && tokenizer.decode(quoted_ids) == quoted_chat.text,
+                          "quoted history content was not rendered or did not round-trip");
+        failures += check(plain_ids == tokenizer.encode(plain_chat.text) &&
+                              count(plain_ids, kMergedFunctionNameToken) == 1,
+                          "a prompt without control spellings no longer encodes as one pass, or "
+                          "a BPE merge across the template/content boundary was split");
+    }
+    return failures;
+}
+
+int test_repeated_special_tokens_scan_linearly() {
+    constexpr std::string_view token = "<|image_pad|>";
+    std::string text;
+    text.reserve(token.size() * 5'000);
+    for (int index = 0; index < 5'000; ++index) { text += token; }
+    const std::vector<int> encoded = fixture_tokenizer().encode(text);
+    return check(encoded.size() == 5'000 && std::all_of(encoded.begin(), encoded.end(),
+                                                        [](int id) { return id == 248056; }),
+                 "repeated special-token scan changed tokenization semantics");
+}
+
+int test_bounded_tokenizer_prefix() {
+    const fi::Tokenizer& tokenizer = fixture_tokenizer();
+    const std::string text =
+        "<|im_start|>user\nA bounded tokenizer must preserve the exact ordinary and special-token "
+        "prefix.<|im_end|>\n";
+    const std::vector<int> full    = tokenizer.encode(text);
+    constexpr std::size_t limit    = 7;
+    const std::vector<int> bounded = tokenizer.encode(text, fi::EncodeOptions{.max_tokens = limit});
+    const std::vector<int> roomy =
+        tokenizer.encode(text, fi::EncodeOptions{.max_tokens = full.size() + 1U});
+    return check(full.size() > limit && bounded.size() == limit &&
+                     std::equal(bounded.begin(), bounded.end(), full.begin()) && roomy == full,
+                 "bounded tokenizer output is not the exact prefix of unbounded tokenization");
+}
+
+int test_context_capacity_guard() {
+    infernix::PromptInput input;
+    infernix::ChatMessage message;
+    message.role = infernix::ChatRole::User;
+    message.parts.push_back(infernix::MessagePart{
+        .kind = infernix::MessagePartKind::Text, .text = "quoted <|image_pad|>", .media = {}});
+    input.messages.push_back(std::move(message));
+
+    const Frontend counting         = make_frontend(resources(), false);
+    const std::uint32_t exact_count = counting.count_tokens(input);
+    infernix::models::qwen3_5::FrontendOptions exact_options;
+    exact_options.vision_enabled = false;
+    exact_options.max_context    = exact_count;
+    const Frontend exact         = make_frontend(resources(), exact_options);
+    int failures = check(exact.prepare(input).summary().prompt_tokens == exact_count,
+                         "Frontend rejected a prompt exactly at max_context");
+
+    infernix::models::qwen3_5::FrontendOptions short_options = exact_options;
+    short_options.max_context                              = exact_count - 1U;
+    const Frontend short_frontend = make_frontend(resources(), short_options);
+    failures += check(short_frontend.count_tokens(input) == exact_count,
+                      "exact token counting was incorrectly bounded by max_context");
+    failures += check(throws_context_length([&] { (void)short_frontend.prepare(input); }, exact_count,
+                                            exact_count - 1U, true),
+                      "Frontend accepted a text prompt at max_context + 1, or lost its counts");
+    // tokenize_chat renders the same ids prepare() would, and has no length limit.
+    const auto prepared_prompt                            = exact.prepare(input);
+    const std::span<const infernix::TokenId> prepared_ids = prepared_prompt.token_ids();
+    failures += check(short_frontend.tokenize_chat(input).ids ==
+                          std::vector<infernix::TokenId>(prepared_ids.begin(), prepared_ids.end()),
+                      "tokenize_chat differs from prepare's ids or was bounded by max_context");
+    // It marks the tokens the model writes: the bodies of the assistant turns and their "<|im_end|>", not the
+    // header, the user turns or the "<|im_start|>" markers.
+    {
+        infernix::PromptInput turns;
+        const auto turn = [&](infernix::ChatRole role, const char* text) {
+            infernix::ChatMessage message;
+            message.role = role;
+            message.parts.push_back(
+                infernix::MessagePart{.kind = infernix::MessagePartKind::Text, .text = text, .media = {}});
+            turns.messages.push_back(std::move(message));
+        };
+        turn(infernix::ChatRole::User, "hi");
+        turn(infernix::ChatRole::Assistant, "ok");
+        turn(infernix::ChatRole::User, "again");
+        turn(infernix::ChatRole::Assistant, "done");
+        const infernix::ChatTokens chat = exact.tokenize_chat(turns);
+        constexpr infernix::TokenId kImStart = 248045, kImEnd = 248046;
+        int runs = 0;
+        bool markers_clean = chat.generated.size() == chat.ids.size(), runs_end_on_im_end = true;
+        for (std::size_t i = 0; markers_clean && i < chat.ids.size(); ++i) {
+            if (chat.generated[i] != 0 && chat.ids[i] == kImStart) { markers_clean = false; }
+            const bool begins = chat.generated[i] != 0 && (i == 0 || chat.generated[i - 1] == 0);
+            const bool ends   = chat.generated[i] != 0 && (i + 1 == chat.ids.size() || chat.generated[i + 1] == 0);
+            runs += begins ? 1 : 0;
+            if (ends && chat.ids[i] != kImEnd) { runs_end_on_im_end = false; }
+        }
+        const bool marked = markers_clean && runs == 2 && runs_end_on_im_end;
+        if (!marked) {
+            for (std::size_t i = 0; i < chat.ids.size(); ++i) {
+                std::cerr << chat.ids[i] << (i < chat.generated.size() && chat.generated[i] != 0 ? "*" : "") << ' ';
+            }
+            std::cerr << "(" << runs << " runs; * marks a generated token)\n";
+        }
+        failures += check(marked, "tokenize_chat did not mark exactly the two assistant turns' bodies through <|im_end|>");
+    }
+
+    std::vector<infernix::TokenId> exact_tokens(exact_count, 0);
+    failures += check(exact.prepare_tokens(exact_tokens).summary().prompt_tokens == exact_count,
+                      "prepare_tokens rejected an exact-capacity token vector");
+    exact_tokens.push_back(0);
+    failures += check(throws_context_length([&] { (void)exact.prepare_tokens(std::move(exact_tokens)); },
+                                            exact_count + 1U, exact_count, true),
+                      "prepare_tokens accepted a token vector at max_context + 1, or lost its counts");
+
+    infernix::models::qwen3_5::FrontendOptions media_options = short_options;
+    media_options.vision_enabled                           = true;
+    const Frontend media_frontend = make_frontend(resources(), media_options);
+    failures += check(throws_context_length([&] {
+                          (void)media_frontend.prepare(
+                              image_text_input({0}, std::string(64, 'x'), "must-not-decode.bin"));
+                      }),
+                      "over-capacity media prompt was not rejected before media decoding");
+
+    std::atomic<int> control_checks{0};
+    infernix::PreparationControl cancelled_during_tokenization{
+        .deadline     = {},
+        .cancellation = infernix::CancellationView(
+            [&control_checks] { return control_checks.fetch_add(1) >= 2; }),
+    };
+    try {
+        (void)media_frontend.prepare(
+            image_text_input({0}, std::string(64, 'x'), "cancel-before-oversize.bin"),
+            cancelled_during_tokenization);
+        failures += check(false, "cancelled over-capacity media prompt completed successfully");
+    } catch (const infernix::RequestError& error) {
+        failures +=
+            check(error.kind() == infernix::RequestErrorKind::Cancelled && control_checks.load() == 3,
+                  "media over-capacity result took priority over tokenization cancellation");
+    }
+    return failures;
+}
+
+int test_selected_template_instruction_prefix() {
+    fi::ChatRenderOptions no_generation;
+    no_generation.add_generation_prompt = false;
+
+    const std::string leading_developer =
+        render_chat_text({chat_message(infernix::ChatRole::Developer, "policy"),
+                          chat_message(infernix::ChatRole::User, "hi")},
+                         no_generation);
+    int failures = check(leading_developer == "<|im_start|>system\npolicy<|im_end|>\n"
+                                              "<|im_start|>user\nhi<|im_end|>\n",
+                         "leading developer did not use the existing Qwen system path");
+
+    const std::string late_system =
+        render_chat_text({chat_message(infernix::ChatRole::User, "hi"),
+                          chat_message(infernix::ChatRole::System, "  current diagnostics  ")},
+                         no_generation);
+    failures += check(late_system == "<|im_start|>user\nhi<|im_end|>\n"
+                                     "<|im_start|>system\ncurrent diagnostics<|im_end|>\n",
+                      "late system turn was not rendered at its original position");
+    failures += check(
+        render_chat_text({chat_message(infernix::ChatRole::User, "hi"),
+                          chat_message(infernix::ChatRole::Developer, "  current diagnostics  ")},
+                         no_generation) == late_system,
+        "developer and system did not lower to the same in-place Qwen block");
+
+    const std::string stable_history =
+        render_chat_text({chat_message(infernix::ChatRole::System, "stable policy"),
+                          chat_message(infernix::ChatRole::User, "hi")},
+                         no_generation);
+    const std::string appended_diagnostics =
+        render_chat_text({chat_message(infernix::ChatRole::System, "stable policy"),
+                          chat_message(infernix::ChatRole::User, "hi"),
+                          chat_message(infernix::ChatRole::System, "current diagnostics")},
+                         no_generation);
+    failures += check(appended_diagnostics.starts_with(stable_history) &&
+                          appended_diagnostics.substr(stable_history.size()) ==
+                              "<|im_start|>system\ncurrent diagnostics<|im_end|>\n",
+                      "appended diagnostics changed the stable serialized history prefix");
+    const std::vector<int> stable_tokens   = fixture_tokenizer().encode(stable_history);
+    const std::vector<int> appended_tokens = fixture_tokenizer().encode(appended_diagnostics);
+    failures +=
+        check(appended_tokens.size() > stable_tokens.size() &&
+                  std::equal(stable_tokens.begin(), stable_tokens.end(), appended_tokens.begin()),
+              "appended diagnostics changed the stable token prefix");
+
+    fi::ChatRenderOptions tools = no_generation;
+    tools.tool_jsons.push_back(
+        R"({"type":"function","function":{"name":"inspect","parameters":{"type":"object"}}})");
+    const std::string tools_with_late_system =
+        render_chat_text({chat_message(infernix::ChatRole::System, "stable policy"),
+                          chat_message(infernix::ChatRole::User, "hi"),
+                          chat_message(infernix::ChatRole::System, "current diagnostics")},
+                         tools);
+    const std::size_t tools_position  = tools_with_late_system.find("# Tools");
+    const std::size_t policy_position = tools_with_late_system.find("stable policy");
+    const std::size_t user_position   = tools_with_late_system.find("<|im_start|>user\nhi");
+    const std::size_t diagnostics_position =
+        tools_with_late_system.find("<|im_start|>system\ncurrent diagnostics");
+    failures +=
+        check(tools_position != std::string::npos && policy_position != std::string::npos &&
+                  user_position != std::string::npos && diagnostics_position != std::string::npos &&
+                  tools_with_late_system.find("# Tools", tools_position + 1) == std::string::npos &&
+                  tools_position < policy_position && policy_position < user_position &&
+                  user_position < diagnostics_position,
+              "late system duplicated or moved the leading tools/instruction block");
+
+    const fi::RenderedChat generated =
+        render_chat({chat_message(infernix::ChatRole::User, "hi"),
+                     chat_message(infernix::ChatRole::System, "current diagnostics")});
+    const std::string assistant_header = "<|im_start|>assistant\n";
+    const std::size_t header           = generated.text.rfind(assistant_header);
+    failures += check(header != std::string::npos && generated.rewrite_checkpoint &&
+                          generated.rewrite_checkpoint->kind ==
+                              infernix::models::qwen3_5::RewriteCheckpointKind::TurnClosure &&
+                          generated.rewrite_checkpoint->offset == header &&
+                          generated.text.find("current diagnostics<|im_end|>\n", 0) < header,
+                      "late system was not included before the generation rewrite boundary");
+
+    fi::ChatMessage invalid = chat_message(infernix::ChatRole::System, "diagnostics");
+    invalid.tool_calls.push_back({.id = "call", .name = "f", .arguments_json = "{}"});
+    failures += check(throws_invalid_argument([&] {
+                          (void)render_chat({chat_message(infernix::ChatRole::User, "hi"), invalid},
+                                            no_generation);
+                      }),
+                      "system turn carrying assistant tool metadata was accepted");
+
+    fi::ChatMessage media_instruction = chat_message(infernix::ChatRole::Developer, "diagnostics");
+    media_instruction.parts.push_back(fi::ChatPart::image({}));
+    failures +=
+        check(throws_invalid_argument([&] {
+                  (void)render_chat({chat_message(infernix::ChatRole::User, "hi"), media_instruction},
+                                    no_generation);
+              }),
+              "developer turn carrying media was accepted");
+
+    fi::ChatMessage invalid_role = chat_message(infernix::ChatRole::User, "bad");
+    invalid_role.role            = static_cast<infernix::ChatRole>(255);
+    failures +=
+        check(throws_invalid_argument([&] {
+                  (void)render_chat({chat_message(infernix::ChatRole::User, "hi"), invalid_role},
+                                    no_generation);
+              }),
+              "invalid typed chat role was accepted");
+    return failures;
+}
+
+int test_assistant_continuation() {
+    fi::ChatRenderOptions options;
+    options.continuation    = infernix::PromptContinuationMode::ContinueFinalAssistant;
+    options.enable_thinking = false;
+    const fi::RenderedChat rendered =
+        render_chat({chat_message(infernix::ChatRole::User, "question"),
+                     chat_message(infernix::ChatRole::Assistant, "answer prefix")},
+                    options);
+    const std::string expected = "<|im_start|>user\nquestion<|im_end|>\n"
+                                 "<|im_start|>assistant\nanswer prefix";
+    int failures               = check(rendered.text == expected,
+                                       "assistant continuation closed the turn or opened a second assistant");
+    failures +=
+        check(rendered.rewrite_checkpoint &&
+                  rendered.rewrite_checkpoint->kind ==
+                      infernix::models::qwen3_5::RewriteCheckpointKind::ResponseReplay &&
+                  rendered.rewrite_checkpoint->offset == expected.find("<|im_start|>assistant"),
+              "assistant continuation did not retain its replayable opener boundary");
+
+    options.enable_thinking = true;
+    failures += check(throws_invalid_argument([&] {
+                          (void)render_chat({chat_message(infernix::ChatRole::User, "question"),
+                                             chat_message(infernix::ChatRole::Assistant, "prefix")},
+                                            options);
+                      }),
+                      "assistant continuation accepted an ambiguous Thinking opener");
+    options.enable_thinking = false;
+    const auto literal      = render_chat(
+        {chat_message(infernix::ChatRole::User, "question"),
+              chat_message(infernix::ChatRole::Assistant, "<think>quoted <|im_end|><|image_pad|>")},
+        options);
+    const auto encoded = fi::encode_rendered_chat(fixture_tokenizer(), literal);
+    failures +=
+        check(!literal.starts_in_reasoning && literal.text.ends_with("<|image_pad|>") &&
+                  std::count(encoded.input_ids.begin(), encoded.input_ids.end(), 248046) == 1 &&
+                  std::none_of(encoded.input_ids.begin(), encoded.input_ids.end(),
+                               [](int id) { return id == 248068 || id == 248056; }),
+              "assistant continuation reinterpreted literal controls");
+    return failures;
+}
+
+int test_rewrite_checkpoint_trace() {
+    const std::string assistant_header = "<|im_start|>assistant\n";
+    fi::ChatMessage first              = chat_message(infernix::ChatRole::Assistant, "");
+    first.reasoning_content            = "first thought";
+    first.parts.front().text           = "first answer";
+    fi::ChatMessage second             = chat_message(infernix::ChatRole::Assistant, "");
+    second.reasoning_content           = "second thought";
+    second.parts.front().text          = "second answer";
+
+    const std::vector<fi::ChatMessage> tool_loop{
+        chat_message(infernix::ChatRole::User, "question"), first,
+        chat_message(infernix::ChatRole::Tool, "result one"), second,
+        chat_message(infernix::ChatRole::Tool, "result two")};
+    const fi::RenderedChat open    = render_chat(tool_loop);
+    const std::size_t first_header = open.text.find(assistant_header);
+    int failures =
+        check(first_header != std::string::npos && open.rewrite_checkpoint &&
+                  open.rewrite_checkpoint->kind ==
+                      infernix::models::qwen3_5::RewriteCheckpointKind::TurnClosure &&
+                  open.rewrite_checkpoint->offset == first_header,
+              "tool loop did not retain the stable prefix before its first assistant turn");
+    const auto initial = render_chat({tool_loop.front()});
+    failures +=
+        check(initial.rewrite_checkpoint && open.rewrite_checkpoint &&
+                  initial.rewrite_checkpoint->recovery_offset ==
+                      open.rewrite_checkpoint->recovery_offset &&
+                  open.rewrite_checkpoint->recovery_offset < open.rewrite_checkpoint->offset &&
+                  open.text.starts_with(
+                      initial.text.substr(0, initial.rewrite_checkpoint->recovery_offset)),
+              "tool history moved the retained input state away from the original user");
+
+    fi::ChatRenderOptions preserve;
+    preserve.preserve_thinking         = true;
+    const fi::RenderedChat preserved   = render_chat(tool_loop, preserve);
+    const std::size_t preserved_header = preserved.text.rfind(assistant_header);
+    failures += check(preserved_header != std::string::npos && preserved.rewrite_checkpoint &&
+                          preserved.rewrite_checkpoint->kind ==
+                              infernix::models::qwen3_5::RewriteCheckpointKind::ResponseReplay &&
+                          preserved.rewrite_checkpoint->offset == preserved_header &&
+                          preserved.rewrite_checkpoint->recovery_offset == preserved_header &&
+                          preserved.text.ends_with("<think>\n"),
+                      "preserve_thinking did not checkpoint before the generation prologue");
+
+    preserve.enable_thinking             = false;
+    const fi::RenderedChat nonthinking   = render_chat(tool_loop, preserve);
+    const std::size_t nonthinking_header = nonthinking.text.rfind(assistant_header);
+    failures += check(nonthinking_header != std::string::npos && nonthinking.rewrite_checkpoint &&
+                          nonthinking.rewrite_checkpoint->kind ==
+                              infernix::models::qwen3_5::RewriteCheckpointKind::ResponseReplay &&
+                          nonthinking.rewrite_checkpoint->offset == nonthinking_header &&
+                          nonthinking.text.ends_with("<think>\n\n</think>\n\n"),
+                      "non-thinking response replay did not checkpoint before its generation "
+                      "prologue");
+
+    std::vector<fi::ChatMessage> next_turn = tool_loop;
+    next_turn.push_back(chat_message(infernix::ChatRole::User, "next question"));
+    const fi::RenderedChat next    = render_chat(next_turn);
+    const std::size_t final_header = next.text.rfind(assistant_header);
+    failures += check(final_header != std::string::npos && next.rewrite_checkpoint &&
+                          next.rewrite_checkpoint->kind ==
+                              infernix::models::qwen3_5::RewriteCheckpointKind::TurnClosure &&
+                          next.rewrite_checkpoint->offset == final_header,
+                      "new user turn did not move the rewrite boundary before its generation "
+                      "opener");
+
+    const fi::RenderedChat branch =
+        render_chat({chat_message(infernix::ChatRole::User, "question"),
+                     chat_message(infernix::ChatRole::User, "summarize the conversation")},
+                    preserve);
+    const fi::RenderedChat source =
+        render_chat({chat_message(infernix::ChatRole::User, "question")}, preserve);
+    failures += check(
+        source.rewrite_checkpoint &&
+            source.rewrite_checkpoint->kind ==
+                infernix::models::qwen3_5::RewriteCheckpointKind::ResponseReplay &&
+            branch.text.starts_with(source.text.substr(0, source.rewrite_checkpoint->offset)) &&
+            !branch.text.starts_with(
+                source.text.substr(0, source.rewrite_checkpoint->offset + assistant_header.size())),
+        "a replacement user suffix lost the stable pre-generation checkpoint");
+
+    fi::ChatRenderOptions no_generation;
+    no_generation.add_generation_prompt = false;
+    const fi::RenderedChat no_assistant =
+        render_chat({chat_message(infernix::ChatRole::User, "question")}, no_generation);
+    failures += check(!no_assistant.rewrite_checkpoint,
+                      "boundary-less prompt unexpectedly published a rewrite boundary");
+
+    no_generation.preserve_thinking                     = true;
+    const fi::RenderedChat preserved_without_generation = render_chat(tool_loop, no_generation);
+    failures += check(!preserved_without_generation.rewrite_checkpoint,
+                      "response-replay boundary was published without a generation opener");
+    no_generation.preserve_thinking = false;
+
+    const fi::RenderedChat wrapped = render_chat(
+        {chat_message(infernix::ChatRole::User, "question"), first,
+         chat_message(infernix::ChatRole::User, "<tool_response>compat result</tool_response>"),
+         second},
+        no_generation);
+    const std::size_t wrapped_first = wrapped.text.find(assistant_header);
+    failures += check(wrapped.rewrite_checkpoint &&
+                          wrapped.rewrite_checkpoint->kind ==
+                              infernix::models::qwen3_5::RewriteCheckpointKind::TurnClosure &&
+                          wrapped.rewrite_checkpoint->offset == wrapped_first,
+                      "bare tool-response wrapper incorrectly advanced the real user turn");
+    return failures;
+}
+
+int test_selected_template_recovery_boundary() {
+    auto assistant              = chat_message(infernix::ChatRole::Assistant, "answer");
+    assistant.reasoning_content = "retained reasoning";
+    const std::vector<std::vector<fi::ChatMessage>> histories{
+        {chat_message(infernix::ChatRole::User, "question"), assistant,
+         chat_message(infernix::ChatRole::Tool, "result")},
+        {chat_message(infernix::ChatRole::Tool, "imported result"), assistant}};
+    int failures = 0;
+    for (const auto& history : histories) {
+        const auto qwen36 = thinking_toggle_template().render(history);
+        const auto qwen38 =
+            fi::CompiledChatTemplate::resolve(reasoning_effort_template_source()).render(history);
+        failures += check(
+            qwen36.rewrite_checkpoint && qwen38.rewrite_checkpoint &&
+                qwen36.rewrite_checkpoint->offset == qwen36.text.find("<|im_start|>assistant\n") &&
+                qwen38.rewrite_checkpoint->offset == qwen38.text.rfind("<|im_start|>assistant\n"),
+            "recovery candidates ignored the selected template's default history policy");
+    }
+    return failures;
+}
+
+int test_adjacent_tool_message_boundary() {
+    fi::ChatMessage assistant = chat_message(infernix::ChatRole::Assistant, "");
+    assistant.tool_calls.push_back(
+        {.id = "", .name = "lookup", .arguments_json = R"({"city":"Paris"})"});
+    const fi::RenderedChat rendered =
+        render_chat({chat_message(infernix::ChatRole::User, "weather?"), std::move(assistant),
+                     chat_message(infernix::ChatRole::Tool, "sunny"),
+                     chat_message(infernix::ChatRole::Tool, "20C")});
+    const fi::EncodedChat encoded = fi::encode_rendered_chat(fixture_tokenizer(), rendered);
+    return check(rendered.message_boundaries.size() == 5 && rendered.message_boundaries[3] &&
+                     encoded.message_boundaries.size() == 5 && encoded.message_boundaries[3] &&
+                     encoded.message_boundaries[4] &&
+                     *encoded.message_boundaries[3] < *encoded.message_boundaries[4],
+                 "adjacent Tool messages lost their exact intermediate message boundary");
+}
+
+int test_literal_cache_boundary() {
+    const auto compiled = fi::CompiledChatTemplate::resolve(
+        "{{ '<think>' if messages|length == 1 else messages[0].content }}"
+        "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}");
+    fi::ChatRenderOptions options;
+    options.cache_markers.push_back({.after_message_count = 1});
+    const auto rendered = compiled.render({chat_message(infernix::ChatRole::User, "<think>"),
+                                           chat_message(infernix::ChatRole::User, "next")},
+                                          options);
+    int failures = check(rendered.cache_boundaries.size() == 1 && !rendered.cache_boundaries[0],
+                         "text equality published a cache boundary with different token meaning");
+    options      = {};
+    options.add_generation_prompt = false;
+    const std::vector<fi::ChatMessage> history{
+        chat_message(infernix::ChatRole::User, "quoted <|image_pad|> <|im_end|>")};
+    auto next = history;
+    next.push_back(chat_message(infernix::ChatRole::Developer, "new diagnostics"));
+    const auto before =
+        fi::encode_rendered_chat(fixture_tokenizer(), render_chat(history, options));
+    const auto after = fi::encode_rendered_chat(fixture_tokenizer(), render_chat(next, options));
+    failures += check(
+        after.input_ids.size() > before.input_ids.size() &&
+            std::equal(before.input_ids.begin(), before.input_ids.end(), after.input_ids.begin()),
+        "appending diagnostics changed the token prefix of quoted message content");
+    return failures;
+}
+
+int test_reasoning_effort_substitution() {
+    using infernix::ReasoningEffort;
+    const std::vector<fi::ChatMessage> question{chat_message(infernix::ChatRole::User, "question")};
+    const auto rendered_effort = [&](const fi::CompiledChatTemplate& compiled,
+                                     ReasoningEffort effort) {
+        return compiled.render(question, {.reasoning_effort = effort}).text;
+    };
+
+    // The official Qwen3.8 template accepts only low, medium and xhigh; the standard values it
+    // rejects render as the nearest one, a tie rounding up.
+    const auto qwen38    = fi::CompiledChatTemplate::resolve(reasoning_effort_template_source());
+    const auto effort_is = [](const std::string& text, std::string_view tier) {
+        return text.find("Reasoning effort is set to " + std::string(tier) + ".") !=
+               std::string::npos;
+    };
+    int failures = check(effort_is(rendered_effort(qwen38, ReasoningEffort::High), "xhigh") &&
+                             effort_is(rendered_effort(qwen38, ReasoningEffort::Max), "xhigh") &&
+                             effort_is(rendered_effort(qwen38, ReasoningEffort::XHigh), "xhigh"),
+                         "Qwen3.8 did not render high and max as its xhigh effort");
+    failures += check(effort_is(rendered_effort(qwen38, ReasoningEffort::Minimal), "low") &&
+                          effort_is(rendered_effort(qwen38, ReasoningEffort::Low), "low"),
+                      "Qwen3.8 did not render minimal as its low effort");
+    const std::string medium = rendered_effort(qwen38, ReasoningEffort::Medium);
+    failures += check(!effort_is(medium, "xhigh") && !effort_is(medium, "low"),
+                      "Qwen3.8 changed an effort it accepts");
+
+    // The nearest accepted effort wins in either direction; the substitute is what renders.
+    const auto sparse = fi::CompiledChatTemplate::resolve(
+        "{%- if reasoning_effort is defined and reasoning_effort not in ('medium', 'max') %}"
+        "{{- raise_exception('unsupported effort') }}{%- endif %}"
+        "<|im_start|>user\n{{ messages[0].content }}<|im_end|>\n<|im_start|>assistant\n"
+        "[{{ reasoning_effort | default('unset') }}]");
+    failures += check(
+        rendered_effort(sparse, ReasoningEffort::High).ends_with("[medium]") &&
+            rendered_effort(sparse, ReasoningEffort::XHigh).ends_with("[max]") &&
+            rendered_effort(sparse, ReasoningEffort::Minimal).ends_with("[medium]") &&
+            sparse.render(question).text.ends_with("[unset]"),
+        "a rejected effort did not render as the nearest accepted one");
+
+    // A template that cannot render the probe (a lone user message) reveals nothing about its
+    // efforts, so none is substituted: an effort it rejects keeps the request's value and raises,
+    // where a probed template would have rendered the nearest accepted one.
+    const auto unprobed = fi::CompiledChatTemplate::resolve(
+        "{%- if messages[0].role != 'system' %}{{- raise_exception('needs a system message') }}"
+        "{%- endif %}"
+        "{%- if reasoning_effort is defined and reasoning_effort not in ('medium', 'max') %}"
+        "{{- raise_exception('unsupported effort') }}{%- endif %}"
+        "<|im_start|>system\n{{ messages[0].content }}<|im_end|>\n"
+        "<|im_start|>user\n{{ messages[1].content }}<|im_end|>\n<|im_start|>assistant\n"
+        "[{{ reasoning_effort | default('unset') }}]");
+    const std::vector<fi::ChatMessage> instructed{
+        chat_message(infernix::ChatRole::System, "instructions"),
+        chat_message(infernix::ChatRole::User, "question")};
+    failures += check(
+        unprobed.render(instructed, {.reasoning_effort = ReasoningEffort::Medium})
+                .text.ends_with("[medium]") &&
+            throws_invalid_argument([&] {
+                (void)unprobed.render(instructed, {.reasoning_effort = ReasoningEffort::High});
+            }),
+        "a template that fails the probe had an effort substituted");
+
+    // A template that rejects every effort keeps the request's value and raises as before.
+    const auto none = fi::CompiledChatTemplate::resolve(
+        "{%- if reasoning_effort is defined %}{{- raise_exception('no effort') }}{%- endif %}"
+        "<|im_start|>user\n{{ messages[0].content }}<|im_end|>\n<|im_start|>assistant\n");
+    failures += check(
+        throws_invalid_argument([&] { (void)rendered_effort(none, ReasoningEffort::High); }),
+        "an effort was invented for a template that accepts none");
+    return failures;
+}
+
+int test_official_resource_guards() {
+    FrontendResources stale_pad     = resources();
+    nlohmann::json tokenizer_config = nlohmann::json::parse(stale_pad.tokenizer_config_json);
+    tokenizer_config["pad_token"]   = "<|vision_pad|>";
+    stale_pad.tokenizer_config_json = tokenizer_config.dump();
+    int failures = check(throws_invalid_argument([&] { (void)make_frontend(stale_pad); }),
+                         "stale Unsloth pad-token policy was accepted");
+
+    FrontendResources mismatched       = resources();
+    nlohmann::json mismatched_config   = nlohmann::json::parse(mismatched.tokenizer_config_json);
+    mismatched_config["chat_template"] = reasoning_effort_template_source();
+    mismatched.tokenizer_config_json   = mismatched_config.dump();
+    const auto standalone              = make_frontend(mismatched, false);
+    infernix::PromptInput input;
+    infernix::ChatMessage message;
+    message.role = infernix::ChatRole::User;
+    message.parts.push_back({.text = "hello"});
+    input.messages.push_back(std::move(message));
+    failures += check(standalone.prepare(input).summary().starts_in_reasoning,
+                      "tokenizer_config template copy overrode the standalone resource");
+    const auto custom   = make_frontend(resources("{{ messages[0].content }}"), false);
+    const auto prepared = custom.prepare(input);
+    failures += check(!prepared.summary().starts_in_reasoning &&
+                          FrontendFactory::inspect(prepared).token_ids ==
+                              fixture_tokenizer().encode("hello"),
+                      "custom template source was not executed");
+
+    return failures;
+}
+
+int test_template_file_execution() {
+    struct Temporary {
+        std::filesystem::path path =
+            std::filesystem::temp_directory_path() /
+            ("infernix-chat-template-" +
+             std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
+             ".jinja");
+
+        ~Temporary() {
+            std::error_code error;
+            std::filesystem::remove(path, error);
+        }
+    } file;
+
+    const std::string source = "{% for m in messages %}{{ m.role }}:{{ m.content }}|{% endfor %}"
+                               "{{ style|default('plain') }}/{{ extra is none }}"
+                               "{{ '<|im_start|>assistant\\n' }}";
+    {
+        std::ofstream stream(file.path);
+        stream << source;
+    }
+    infernix::models::qwen3_5::FrontendOptions options;
+    options.vision_enabled     = false;
+    options.chat_template_path = file.path;
+    const auto overridden      = make_frontend(resources("{{ messages[0].content }}"), options);
+    {
+        std::ofstream stream(file.path);
+        stream << "changed after startup";
+    }
+    infernix::PromptInput input;
+    for (const auto role :
+         {infernix::ChatRole::User, infernix::ChatRole::System, infernix::ChatRole::Developer}) {
+        infernix::ChatMessage message;
+        message.role = role;
+        message.parts.push_back({.text = "text"});
+        input.messages.push_back(std::move(message));
+    }
+    input.options.enable_thinking           = true;
+    input.options.chat_template_kwargs_json = R"({"style":"custom","extra":null})";
+    const auto prepared                     = overridden.prepare(input);
+    const auto expected                     = fixture_tokenizer().encode(
+        "user:text|system:text|developer:text|custom/True<|im_start|>assistant\n");
+    int failures = check(
+        FrontendFactory::inspect(prepared).token_ids == expected &&
+            !prepared.summary().starts_in_reasoning &&
+            overridden.count_tokens(input) == expected.size(),
+        "external source, ordered roles, kwargs, or rendered thinking state were not respected");
+    const auto embedded = make_frontend(resources(source), false);
+    const auto same     = embedded.prepare(input);
+    failures += check(FrontendFactory::inspect(same).token_ids == expected,
+                      "embedded and external copies of the same template rendered differently");
+    const auto rejects_system = make_frontend(
+        resources("{% for m in messages %}{% if m.role == 'system' %}{{ raise_exception('template "
+                  "declines system') }}{% endif %}{% endfor %}ok"),
+        false);
+    failures += check(throws_invalid_argument([&] { (void)rejects_system.prepare(input); }),
+                      "engine replaced a template's own role rule");
+    input.options.chat_template_kwargs_json = R"({"messages":[]})";
+    failures += check(throws_invalid_argument([&] { (void)overridden.prepare(input); }),
+                      "template kwargs overwrote engine-owned messages");
+    {
+        std::ofstream stream(file.path);
+        stream << "{% if %}";
+    }
+    failures += check(throws_invalid_argument([&] { (void)make_frontend(resources(), options); }),
+                      "malformed external template passed startup parsing");
+    return failures;
+}
+
+int test_tool_history_arguments() {
+    const auto frontend = make_frontend(
+        resources("{{ messages[1].tool_calls[1].function.arguments|tojson }}"), false);
+    infernix::PromptInput input;
+    input.messages = {
+        {.role = infernix::ChatRole::User, .parts = {{.text = "run the tool"}}},
+        {.role       = infernix::ChatRole::Assistant,
+         .tool_calls = {{.id = "first", .name = "noop", .arguments_json = "{}"},
+                        {.id = "second", .name = "legacy"}}},
+        {.role = infernix::ChatRole::Tool, .parts = {{.text = "done"}}, .tool_call_id = "second"}};
+    auto& arguments = input.messages[1].tool_calls[1].arguments_json;
+    int failures    = 0;
+    for (const auto bad : {R"({"x": nope})", R"({"x":)", "[]", "null", R"({"x":1e99999})"}) {
+        arguments     = bad;
+        bool rejected = false;
+        try {
+            (void)frontend.prepare(input);
+        } catch (const std::invalid_argument& error) {
+            rejected = true;
+            const std::string_view message(error.what());
+            failures += check(message.find("messages[1].tool_calls[1]") != message.npos &&
+                                  message.find("legacy") != message.npos,
+                              "invalid tool history lost its message and call identity");
+            if (arguments == R"({"x": nope})")
+                failures += check(message.find("byte 8") != message.npos,
+                                  "invalid tool history lost its JSON error position");
+        }
+        failures += check(rejected, "invalid tool history was accepted");
+    }
+    for (const auto valid : {"", "{}", R"({"z":[1,true,null,{"s":"a\nb\"c"}],"a":2})"}) {
+        arguments           = valid;
+        const auto prepared = frontend.prepare(input);
+        const auto rendered =
+            fixture_tokenizer().decode(FrontendFactory::inspect(prepared).token_ids);
+        const auto expected = arguments.empty() ? nlohmann::ordered_json::object()
+                                                : nlohmann::ordered_json::parse(arguments);
+        failures += check(nlohmann::ordered_json::parse(rendered).dump() == expected.dump(),
+                          "tool history changed argument values or object order");
+    }
+    return failures;
+}
+
+int test_media_token_ids_come_from_tokenizer() {
+    auto source    = resources();
+    auto tokenizer = nlohmann::json::parse(source.tokenizer_json);
+    auto config    = nlohmann::json::parse(source.tokenizer_config_json);
+    for (auto& token : tokenizer["added_tokens"]) {
+        if (token["content"] == "<|image_pad|>") { token["id"] = 1600; }
+    }
+    config["added_tokens_decoder"]["1600"] = config["added_tokens_decoder"]["248056"];
+    config["added_tokens_decoder"].erase("248056");
+    source.tokenizer_json        = tokenizer.dump();
+    source.tokenizer_config_json = config.dump();
+    const auto frontend          = make_frontend(source);
+    const auto prompt            = frontend.prepare(image_input());
+    const auto& data             = FrontendFactory::inspect(prompt);
+    return check(data.has_media() &&
+                     std::count(data.token_ids.begin(), data.token_ids.end(), 1600) > 0 &&
+                     std::count(data.token_ids.begin(), data.token_ids.end(), 248056) == 0,
+                 "Vision preparation ignored the loaded image token ID");
+}
+
+int test_text_and_image_prepare(const Frontend& frontend) {
+    infernix::ChatMessage text_message;
+    text_message.role = infernix::ChatRole::User;
+    text_message.parts.push_back(
+        infernix::MessagePart{.kind = infernix::MessagePartKind::Text, .text = "x", .media = {}});
+    infernix::PromptInput text_input;
+    text_input.messages.push_back(std::move(text_message));
+    auto text             = frontend.prepare(std::move(text_input));
+    const auto& text_data = FrontendFactory::inspect(text);
+    const std::vector<infernix::TokenId> expected{248045,
+                                                fixture_byte_token('u'),
+                                                fixture_byte_token('s'),
+                                                fixture_byte_token('e'),
+                                                fixture_byte_token('r'),
+                                                32,
+                                                0,
+                                                248046,
+                                                32,
+                                                248045,
+                                                31,
+                                                248068,
+                                                32};
+    int failures =
+        check(text_data.token_ids == expected, "text frontend did not render/tokenize chat");
+    failures += check(text_data.identity.rewrite_checkpoint &&
+                          text_data.identity.rewrite_checkpoint->kind ==
+                              infernix::models::qwen3_5::RewriteCheckpointKind::TurnClosure &&
+                          text_data.identity.rewrite_checkpoint->frontier == 9 &&
+                          text_data.identity.rewrite_checkpoint->recovery_frontier == 7 &&
+                          text_data.starts_in_reasoning && !text_data.has_media(),
+                      "text frontend did not preserve prefix/thinking identity");
+    failures +=
+        check(text_data.position_axis(0).back() == 12 && text_data.position_axis(1).back() == 12 &&
+                  text_data.position_axis(2).back() == 12,
+              "text frontend did not construct axis-major positions");
+
+    infernix::ChatMessage preserved_message;
+    preserved_message.role = infernix::ChatRole::User;
+    preserved_message.parts.push_back(
+        infernix::MessagePart{.kind = infernix::MessagePartKind::Text, .text = "x", .media = {}});
+    infernix::PromptInput preserved_input;
+    preserved_input.messages.push_back(std::move(preserved_message));
+    preserved_input.options.preserve_thinking = true;
+    const auto preserved_prompt               = frontend.prepare(std::move(preserved_input));
+    const auto& preserved_data                = FrontendFactory::inspect(preserved_prompt);
+    failures += check(preserved_data.identity.rewrite_checkpoint &&
+                          preserved_data.identity.rewrite_checkpoint->kind ==
+                              infernix::models::qwen3_5::RewriteCheckpointKind::ResponseReplay &&
+                          preserved_data.identity.rewrite_checkpoint->frontier == 9 &&
+                          preserved_data.identity.rewrite_checkpoint->frontier <
+                              preserved_data.token_ids.size(),
+                      "preserve-thinking prompt did not publish a pre-generation response "
+                      "checkpoint");
+
+    infernix::ChatMessage nonthinking_message;
+    nonthinking_message.role = infernix::ChatRole::User;
+    nonthinking_message.parts.push_back(
+        infernix::MessagePart{.kind = infernix::MessagePartKind::Text, .text = "x", .media = {}});
+    infernix::PromptInput nonthinking_input;
+    nonthinking_input.messages.push_back(std::move(nonthinking_message));
+    nonthinking_input.options.preserve_thinking = true;
+    nonthinking_input.options.enable_thinking   = false;
+    const auto nonthinking_prompt               = frontend.prepare(std::move(nonthinking_input));
+    const auto& nonthinking_data                = FrontendFactory::inspect(nonthinking_prompt);
+    failures += check(nonthinking_data.identity.rewrite_checkpoint &&
+                          nonthinking_data.identity.rewrite_checkpoint->kind ==
+                              infernix::models::qwen3_5::RewriteCheckpointKind::ResponseReplay &&
+                          nonthinking_data.identity.rewrite_checkpoint->frontier == 9 &&
+                          nonthinking_data.identity.rewrite_checkpoint->frontier <
+                              nonthinking_data.token_ids.size() &&
+                          !nonthinking_data.starts_in_reasoning,
+                      "non-thinking prompt did not publish a pre-generation response checkpoint");
+
+    infernix::MessagePart image;
+    image.kind              = infernix::MessagePartKind::Media;
+    image.media.kind        = infernix::MediaKind::Image;
+    image.media.bytes       = gradient_ppm();
+    image.media.media_type  = "image/x-portable-pixmap";
+    image.media.source_name = "inline.ppm";
+    infernix::ChatMessage image_message;
+    image_message.role = infernix::ChatRole::User;
+    image_message.parts.push_back(std::move(image));
+    infernix::PromptInput image_input;
+    image_input.messages.push_back(std::move(image_message));
+    image_input.context_cache.markers.push_back(infernix::PromptCacheMarker{
+        .after_message_count      = 1,
+        .kind                     = infernix::PromptCacheMarkerKind::PrivateLongAnchor,
+        .location                 = infernix::PromptCacheMarkerLocation::MessagePartBoundary,
+        .after_message_part_count = 1,
+    });
+    auto prepared             = frontend.prepare(std::move(image_input));
+    const auto& prepared_data = FrontendFactory::inspect(prepared);
+    failures += check(prepared_data.has_media() && prepared_data.vision_items.size() == 1,
+                      "image frontend did not retain one Vision item");
+    if (!prepared_data.vision_items.empty()) {
+        const auto& item = prepared_data.vision_items.front();
+        failures +=
+            check(item.grid.temporal == 1 && item.grid.height == 4 && item.grid.width == 4 &&
+                      item.patch_count == 16 && item.content_digest == kGradientDigest &&
+                      item.token_spans.size() == 1 && item.token_spans.front().count == 4,
+                  "image frontend grid/patch/placeholder geometry is incorrect");
+        if (!item.token_spans.empty()) {
+            const std::size_t span = item.token_spans.front().begin;
+            failures += check(
+                prepared_data.position_axis(0)[span] == prepared_data.position_axis(1)[span] &&
+                    prepared_data.position_axis(1)[span] == prepared_data.position_axis(2)[span] &&
+                    prepared_data.position_axis(1)[span + 2] ==
+                        prepared_data.position_axis(1)[span] + 1 &&
+                    prepared_data.position_axis(2)[span + 1] ==
+                        prepared_data.position_axis(2)[span] + 1,
+                "image frontend MRoPE positions are incorrect");
+        }
+    }
+    const std::span<const std::uint16_t> image_patches =
+        prepared_data.media_payloads.size() == 1 && prepared_data.media_payloads.front()
+            ? prepared_data.media_payloads.front()->span()
+            : std::span<const std::uint16_t>{};
+    failures += check(
+        image_patches.size() == 16 * 1536 && prepared_data.prepare.raw_patches == 16 &&
+            prepared_data.prepare.vision_tokens == 4 && prepared_data.identity.reusable &&
+            prepared_data.identity.rewrite_checkpoint &&
+            prepared_data.identity.rewrite_checkpoint->kind ==
+                infernix::models::qwen3_5::RewriteCheckpointKind::TurnClosure &&
+            prepared_data.identity.rewrite_checkpoint->frontier < prepared_data.token_ids.size(),
+        "image frontend did not own the expected patch payload and identity");
+    if (!prepared_data.vision_items.empty() &&
+        !prepared_data.vision_items.front().token_spans.empty()) {
+        const auto span            = prepared_data.vision_items.front().token_spans.front();
+        const auto& hints          = prepared_data.tap_hints.hints;
+        const auto explicit_marker = std::find_if(hints.begin(), hints.end(), [](const auto& hint) {
+            return hint.kind == TapHintKind::Explicit;
+        });
+        failures += check(explicit_marker != hints.end() &&
+                              explicit_marker->position >= span.begin + span.count &&
+                              prepared_data.identity.rewrite_checkpoint &&
+                              prepared_data.identity.rewrite_checkpoint->recovery_frontier ==
+                                  explicit_marker->position &&
+                              explicit_marker->position < prepared_data.token_ids.size(),
+                          "media expansion did not remap the following message cache boundary");
+    }
+    if (image_patches.size() == 16 * 1536) {
+        failures += check(image_patches[0] == bf16_bits(-1.0F) &&
+                              image_patches[1] == bf16_bits(1.0F / 127.5F - 1.0F) &&
+                              image_patches[256] == bf16_bits(-1.0F) &&
+                              image_patches[1536] == bf16_bits(16.0F / 127.5F - 1.0F),
+                          "image frontend patch normalization/order is incorrect");
+    }
+    return failures;
+}
+
+int test_template_media_contract() {
+    int failures = 0;
+    for (const char* source : {"<|image_pad|>", "<|vision_start|><|image_pad|><|vision_end|>"}) {
+        failures += check(throws_invalid_argument([&] {
+                              (void)fi::CompiledChatTemplate::resolve(source).render(
+                                  {chat_message(infernix::ChatRole::User, "hello")});
+                          }),
+                          "invalid template-authored media controls were accepted");
+    }
+    const auto missing =
+        make_frontend(resources("{% for m in messages %}{{ m.role }}{% endfor %}"));
+    failures += check(throws_invalid_argument([&] { (void)missing.prepare(image_input()); }),
+                      "a template that omits an input image was accepted");
+    const auto wrong_type = make_frontend(resources("<|vision_start|><|video_pad|><|vision_end|>"));
+    failures += check(throws_invalid_argument([&] { (void)wrong_type.prepare(image_input()); }),
+                      "template media type mismatch was accepted");
+    const auto frontend = make_frontend(resources());
+    auto input          = image_input();
+    const infernix::MessagePart quoted{
+        .text = "quoted <|vision_start|><|image_pad|><|vision_end|> <|video_pad|>"};
+    input.messages.front().parts.insert(input.messages.front().parts.begin(), quoted);
+    input.messages.front().parts.push_back(quoted);
+    const auto prepared = frontend.prepare(input);
+    const auto& data    = FrontendFactory::inspect(prepared);
+    failures +=
+        check(data.vision_items.size() == 1 && data.prepare.vision_tokens == 4 &&
+                  std::count(data.token_ids.begin(), data.token_ids.end(), 248056) == 4 &&
+                  std::count(data.token_ids.begin(), data.token_ids.end(), 248053) == 1 &&
+                  std::count(data.token_ids.begin(), data.token_ids.end(), 248054) == 1 &&
+                  std::count(data.token_ids.begin(), data.token_ids.end(), 248057) == 0 &&
+                  frontend.count_tokens(input) == data.token_ids.size(),
+              "literal media markers interfered with real image expansion or token counting");
+    return failures;
+}
+
+int test_image_resize_rejection_policy() {
+    FrontendResources owned = resources();
+    owned.preprocessor_config_json =
+        R"({"patch_size":16,"temporal_patch_size":2,"merge_size":2,"image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5],"size":{"shortest_edge":4096,"longest_edge":1048576}})";
+    const Frontend frontend = make_frontend(owned);
+
+    infernix::PromptInput small = image_input();
+    small.messages[0].parts[0].media.image_resize_policy =
+        infernix::ImageResizePolicy::RejectOversized;
+    int failures = check(frontend.count_tokens(std::move(small)) != 0,
+                         "oversized_image=error rejected an image that needed no downsize");
+
+    infernix::PromptInput oversized =
+        image_text_input(block_ppm(2048, 1024, 127), {}, "oversized.ppm");
+    oversized.messages[0].parts[0].media.image_resize_policy =
+        infernix::ImageResizePolicy::RejectOversized;
+    try {
+        (void)frontend.count_tokens(std::move(oversized));
+        failures += check(false, "oversized_image=error allowed a required Vision downsize");
+    } catch (const infernix::RequestError& error) {
+        failures += check(error.kind() == infernix::RequestErrorKind::InvalidMedia,
+                          "oversized_image=error used the wrong request-error classification");
+    }
+    return failures;
+}
+
+// The Vision canvas of the transformers smart resize (factor 32, size 8,192..4,194,304 pixels): the
+// grid rounds half to even, the maximum is tested on the rounded area and then floors, the minimum
+// scales up and ceils. The expected canvases are the reference's, recomputed by hand from the
+// published formula; each token is one 32x32 block.
+int test_image_smart_resize_canvases() {
+    FrontendResources owned = resources();
+    owned.preprocessor_config_json =
+        R"({"patch_size":16,"temporal_patch_size":2,"merge_size":2,"image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5],"size":{"shortest_edge":8192,"longest_edge":4194304}})";
+    const Frontend frontend = make_frontend(owned);
+
+    struct Case {
+        int width, height, canvas_width, canvas_height;
+        const char* why;
+    };
+    const Case cases[] = {
+        {1280, 720, 1280, 704, "720/32 = 22.5 rounds to the even 22, not 23"},
+        {1000, 10, 928, 32, "a height that rounds to 0 takes the minimum-area branch"},
+        {2721, 1595, 2656, 1536, "the rounded area is over the maximum, so both sides floor after scaling"},
+        {90, 5, 384, 32, "a tiny image scales up to the minimum area and ceils"},
+        {1024, 1024, 1024, 1024, "an in-range multiple of the factor is kept"},
+        {2049, 1023, 2048, 1024, "a size just off the grid rounds to it"},
+    };
+    int failures = 0;
+    for (const Case& c : cases) {
+        const auto prepared = frontend.prepare(
+            image_text_input(block_ppm(c.width, c.height, 127), {}, "smart-resize.ppm"));
+        const auto& data = FrontendFactory::inspect(prepared);
+        const std::uint64_t expected =
+            static_cast<std::uint64_t>(c.canvas_width / 32) * static_cast<std::uint64_t>(c.canvas_height / 32);
+        const bool matches = data.vision_items.size() == 1 && data.prepare.vision_tokens == expected &&
+                             data.prepare.raw_patches == expected * 4;
+        if (!matches) {
+            std::cerr << "smart resize canvas differs from the reference for " << c.width << "x" << c.height
+                      << " (" << c.why << "): " << data.prepare.vision_tokens << " tokens, expected " << expected
+                      << '\n';
+        }
+        failures += matches ? 0 : 1;
+    }
+    return failures;
+}
+
+int test_explicit_leading_instruction_cache_boundary() {
+    const Frontend frontend           = make_frontend(resources(), false);
+    constexpr std::string_view stable = "stable cache section.";
+    infernix::ChatMessage system;
+    system.role = infernix::ChatRole::System;
+    system.parts.push_back(infernix::MessagePart{
+        .kind = infernix::MessagePartKind::Text, .text = std::string(stable), .media = {}});
+    system.parts.push_back(infernix::MessagePart{
+        .kind = infernix::MessagePartKind::Text, .text = "\ndynamic working directory", .media = {}});
+    infernix::ChatMessage user;
+    user.role = infernix::ChatRole::User;
+    user.parts.push_back(infernix::MessagePart{
+        .kind = infernix::MessagePartKind::Text, .text = "question", .media = {}});
+
+    infernix::PromptInput input;
+    input.messages.push_back(std::move(system));
+    input.messages.push_back(std::move(user));
+    input.options.tool_jsons.push_back(
+        R"({"type":"function","function":{"name":"inspect","parameters":{"type":"object"}}})");
+    input.context_cache.markers.push_back(infernix::PromptCacheMarker{
+        .kind                      = infernix::PromptCacheMarkerKind::SharedStablePrefix,
+        .location                  = infernix::PromptCacheMarkerLocation::LeadingInstructionBoundary,
+        .leading_instruction_bytes = static_cast<std::uint32_t>(stable.size()),
+    });
+
+    const auto prepared        = frontend.prepare(std::move(input));
+    const auto& data           = FrontendFactory::inspect(prepared);
+    const auto& hints          = data.tap_hints.hints;
+    const auto explicit_marker = std::find_if(hints.begin(), hints.end(), [](const auto& hint) {
+        return hint.kind == TapHintKind::Explicit;
+    });
+    return check(explicit_marker != hints.end() && explicit_marker->position != 0 &&
+                     explicit_marker->position < data.token_ids.size(),
+                 "explicit leading-system cache boundary was lost or shadowed by the automatic "
+                 "full-system marker");
+}
+
+int test_trimmed_source_cache_boundaries() {
+    struct Case {
+        std::vector<std::string> parts;
+        std::size_t marked_part;
+        std::string expression;
+        std::optional<std::string> prefix;
+    };
+
+    const std::vector<Case> cases{
+        {{"policy\n"}, 1, "m.content|trim", "policy"},
+        {{"\u3000policy\u00a0\r\n"}, 1, "m.content|trim", "policy"},
+        {{" \t"}, 1, "m.content|trim", ""},
+        {{" \t", "policy\n"}, 1, "m.content|trim", ""},
+        {{"policy ", "\t\n"}, 1, "m.content|trim", "policy"},
+        {{"stable\n", "dynamic\n"}, 1, "m.content|trim", "stable\n"},
+        {{"policy", "\n"}, 2, "m.content|trim", "policy"},
+        {{"  policy\n"}, 1, "norm(m.content)", "policy"},
+        {{"  policy\n"}, 1, "(' ' ~ m.content ~ ' ')|trim", "policy"},
+        {{"policy\n"}, 1, "(m.content|trim) ~ ' suffix'", "policy"},
+        {{"xxpolicyxx"}, 1, "m.content.rstrip('x').lstrip('x')", "policy"},
+        {{"policy\n"}, 1, "(m.content|trim).rstrip('y')", "polic"},
+        {{"policy\n"}, 1, "(m.content|trim)[1:]", "olicy"},
+        {{" straße\n"}, 1, "m.content|trim|upper", "STRASSE"},
+        {{"x\n"}, 1, "(m.content|trim) ~ 'y'", std::nullopt},
+        {{"policy\n"}, 1, "(m.content|trim) ~ '/' ~ (m.content|trim)", std::nullopt},
+        {{"policy\n"}, 1, "(m.content|trim)[:-1]", std::nullopt},
+        {{"policy\n"}, 1, "m.content[:-1]", std::nullopt},
+        {{"policy\n"}, 1, "m.content|trim|tojson", std::nullopt},
+        {{"policy\n"}, 1, "'omitted'", std::nullopt},
+    };
+    int failures = 0;
+    for (const auto& item : cases) {
+        auto source = resources("{% macro norm(x) %}{{ x|trim }}{% endmacro %}"
+                                "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ " +
+                                item.expression +
+                                " }}<|im_end|>\n{% endfor %}"
+                                "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}");
+        // A trimmed source endpoint can become the interior of an ordinary BPE token.
+        auto tokenizer_json                    = nlohmann::json::parse(source.tokenizer_json);
+        tokenizer_json["model"]["vocab"]["xy"] = 2000;
+        tokenizer_json["model"]["merges"]      = nlohmann::json::array({{"x", "y"}});
+        source.tokenizer_json                  = tokenizer_json.dump();
+        const fi::Tokenizer tokenizer(
+            {source.tokenizer_json, source.tokenizer_config_json, source.generation_config_json});
+        const auto frontend = make_frontend(source, false);
+        for (const auto role : {infernix::ChatRole::System, infernix::ChatRole::User}) {
+            infernix::PromptInput input;
+            infernix::ChatMessage marked;
+            marked.role            = role;
+            std::size_t source_end = 0;
+            for (std::size_t i = 0; i < item.parts.size(); ++i) {
+                marked.parts.push_back({.text = item.parts[i]});
+                if (i < item.marked_part) source_end += item.parts[i].size();
+            }
+            input.messages.push_back(std::move(marked));
+            infernix::ChatMessage suffix;
+            suffix.role = infernix::ChatRole::User;
+            suffix.parts.push_back({.text = "question"});
+            input.messages.push_back(std::move(suffix));
+            input.context_cache.allow_engine_automatic_shared_prefixes = false;
+            infernix::PromptCacheMarker marker;
+            marker.kind     = infernix::PromptCacheMarkerKind::SharedStablePrefix;
+            marker.evidence = infernix::SharedCandidateEvidence::ExplicitBoundary;
+            if (role == infernix::ChatRole::System) {
+                marker.location = infernix::PromptCacheMarkerLocation::LeadingInstructionBoundary;
+                marker.leading_instruction_bytes = static_cast<std::uint32_t>(source_end);
+            } else {
+                marker.location            = infernix::PromptCacheMarkerLocation::MessagePartBoundary;
+                marker.after_message_count = 1;
+                marker.after_message_part_count = static_cast<std::uint32_t>(item.marked_part);
+            }
+            input.context_cache.markers.push_back(marker);
+            const auto prepared       = frontend.prepare(input);
+            const auto& data          = FrontendFactory::inspect(prepared);
+            const auto opportunities  = marker_hints(data);
+            if (item.prefix) {
+                const std::string expected =
+                    "<|im_start|>" +
+                    std::string(role == infernix::ChatRole::System ? "system" : "user") + "\n" +
+                    *item.prefix;
+                const bool matches =
+                    opportunities.size() == 1 &&
+                    opportunities[0].position < data.token_ids.size() &&
+                    tokenizer.decode(std::span(data.token_ids).first(opportunities[0].position)) ==
+                        expected;
+                if (!matches) {
+                    std::cerr << "expression=" << item.expression
+                              << " role=" << (role == infernix::ChatRole::System ? "system" : "user")
+                              << " failed to preserve the trimmed source boundary\n";
+                }
+                failures += check(
+                    matches, "trimmed source marker did not resolve to the expected token prefix");
+            } else {
+                failures +=
+                    check(opportunities.empty(),
+                          "ambiguous or omitted source boundary created a cache opportunity");
+            }
+            input.context_cache.markers.clear();
+            const auto plain = frontend.prepare(std::move(input));
+            failures += check(data.token_ids == FrontendFactory::inspect(plain).token_ids,
+                              "cache boundary metadata changed the rendered token sequence");
+        }
+    }
+    return failures;
+}
+
+int test_source_part_recovery_boundary() {
+    const std::string custom_template =
+        "{% for m in messages %}[{{ m.role }}]{{ m.content }}[/complete-message]\n{% endfor %}"
+        "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+    int failures = 0;
+    for (const bool custom : {false, true}) {
+        const auto frontend = make_frontend(
+            resources(custom ? custom_template : thinking_toggle_template_source()), false);
+        for (const auto& [role, name] : {std::pair{infernix::ChatRole::User, "user"},
+                                         std::pair{infernix::ChatRole::System, "system"},
+                                         std::pair{infernix::ChatRole::Developer, "developer"}}) {
+            for (const bool preserve : {false, true}) {
+                infernix::PromptInput input;
+                infernix::ChatMessage seed;
+                seed.role = infernix::ChatRole::User;
+                seed.parts.push_back({.text = "seed"});
+                input.messages.push_back(std::move(seed));
+                infernix::ChatMessage message;
+                message.role = role;
+                message.parts.push_back({.text = "alpha"});
+                message.parts.push_back({.text = " beta"});
+                input.messages.push_back(std::move(message));
+                input.options.preserve_thinking                            = preserve;
+                input.options.enable_thinking                              = !preserve;
+                input.context_cache.allow_engine_automatic_shared_prefixes = false;
+                input.context_cache.markers.push_back({
+                    .after_message_count = 2,
+                    .evidence            = infernix::SharedCandidateEvidence::DefaultAutomatic,
+                    .location            = infernix::PromptCacheMarkerLocation::MessagePartBoundary,
+                    .after_message_part_count = 2,
+                });
+                const auto prepared = frontend.prepare(input);
+                const auto& data    = FrontendFactory::inspect(prepared);
+                const std::string expected =
+                    custom ? "[user]seed[/complete-message]\n[" + std::string(name) + "]alpha beta"
+                           : "<|im_start|>user\nseed<|im_end|>\n<|im_start|>" +
+                                 std::string(role == infernix::ChatRole::User ? "user" : "system") +
+                                 "\nalpha beta";
+                const auto hints    = marker_hints(data);
+                const auto frontier = hints.empty() ? 0U : hints.front().position;
+                const auto& rewrite = data.identity.rewrite_checkpoint;
+                failures += check(
+                    frontier > 0 && frontier < data.token_ids.size() && hints.size() == 1 &&
+                        fixture_tokenizer().decode(std::span(data.token_ids).first(frontier)) ==
+                            expected &&
+                        rewrite && rewrite->frontier > frontier &&
+                        rewrite->recovery_frontier == (custom ? rewrite->frontier : frontier),
+                    "source-part caching or proven input recovery changed its rendered position");
+                input.messages.back().parts.back().text += " additional content";
+                const auto extended  = frontend.prepare(std::move(input));
+                const auto& expanded = FrontendFactory::inspect(extended);
+                failures +=
+                    check(frontier > 0 && frontier < expanded.token_ids.size() &&
+                              std::equal(data.token_ids.begin(), data.token_ids.begin() + frontier,
+                                         expanded.token_ids.begin()),
+                          "growing a message lost the retained source-part prefix");
+            }
+        }
+    }
+    return failures;
+}
+
+int test_input_recovery_requires_proven_closing() {
+    int failures = 0;
+    for (const std::string body :
+         {"{{ m.content }}template suffix", "{{ m.content }}{{ m.content }}"}) {
+        const auto compiled = fi::CompiledChatTemplate::resolve(
+            "{% for m in messages %}<|im_start|>{{ m.role }}\n" + body +
+            "<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif "
+            "%}");
+        const auto rendered = compiled.render({chat_message(infernix::ChatRole::User, "content")});
+        failures +=
+            check(rendered.rewrite_checkpoint && rendered.rewrite_checkpoint->recovery_offset ==
+                                                     rendered.rewrite_checkpoint->offset,
+                  "unproved custom source boundary replaced the typed recovery state");
+    }
+    const auto empty = render_chat({chat_message(infernix::ChatRole::User, "")});
+    failures += check(empty.rewrite_checkpoint && empty.rewrite_checkpoint->recovery_offset ==
+                                                      empty.rewrite_checkpoint->offset,
+                      "empty user content fabricated an earlier source recovery point");
+    return failures;
+}
+
+int test_automatic_message_boundary_fallback() {
+    // The generation-dependent suffix prevents proving a complete-message prefix. The source
+    // content still identifies an exact last-part boundary in the actual serialized prompt.
+    const auto frontend =
+        make_frontend(resources("{% for m in messages %}{{ m.role }}:{{ m.content }}{% endfor %}"
+                                "{% if add_generation_prompt %}|live|<|im_start|>assistant\n"
+                                "{% else %}|closed|{% endif %}"),
+                      false);
+    const auto expected = fixture_tokenizer().encode("user:alpha beta");
+    using Evidence      = infernix::SharedCandidateEvidence;
+    int failures        = 0;
+    for (const auto evidence :
+         {Evidence::DefaultAutomatic, Evidence::RequestedAutomatic, Evidence::ExplicitBoundary,
+          Evidence::ExplicitBoundary | Evidence::DefaultAutomatic}) {
+        infernix::PromptInput input;
+        infernix::ChatMessage message;
+        message.role = infernix::ChatRole::User;
+        message.parts.push_back({.text = "alpha"});
+        message.parts.push_back({.text = " beta"});
+        input.messages.push_back(std::move(message));
+        input.context_cache.allow_engine_automatic_shared_prefixes = false;
+        input.context_cache.markers.push_back({
+            .after_message_count = 1,
+            .evidence            = evidence,
+            .location            = infernix::PromptCacheMarkerLocation::MessageBoundary,
+        });
+        const auto prepared = frontend.prepare(std::move(input));
+        const auto& data    = FrontendFactory::inspect(prepared);
+        // A message-boundary marker becomes a tap only at a proven message boundary: an
+        // unproved boundary yields no tap, whatever the marker's evidence.
+        failures += check(data.token_ids.size() > expected.size() &&
+                              std::equal(expected.begin(), expected.end(), data.token_ids.begin()) &&
+                              marker_hints(data).empty(),
+                          "unproved message boundary produced a cache tap");
+    }
+    return failures;
+}
+
+int test_media_admission_uses_aggregate_resources(const Frontend& frontend) {
+    constexpr std::size_t kMediaItems     = 17;
+    const std::vector<std::uint8_t> bytes = gradient_ppm();
+    infernix::ChatMessage message;
+    message.role = infernix::ChatRole::User;
+    for (std::size_t index = 0; index < kMediaItems; ++index) {
+        infernix::OwnedMedia media;
+        media.kind        = infernix::MediaKind::Image;
+        media.bytes       = bytes;
+        media.media_type  = "image/x-portable-pixmap";
+        media.source_name = "aggregate-" + std::to_string(index) + ".ppm";
+        message.parts.push_back(infernix::MessagePart{
+            .kind = infernix::MessagePartKind::Media, .text = {}, .media = std::move(media)});
+    }
+    infernix::PromptInput input;
+    input.messages.push_back(std::move(message));
+    const auto prepared = frontend.prepare(std::move(input));
+    const auto& data    = FrontendFactory::inspect(prepared);
+    int failures        = check(data.prepare.media_items == kMediaItems &&
+                                    data.prepare.media_bytes == kMediaItems * bytes.size() &&
+                                    data.prepare.raw_patches == kMediaItems * 16 &&
+                                    data.prepare.vision_tokens == kMediaItems * 4 &&
+                                    data.vision_items.size() == kMediaItems,
+                                "frontend retained an item-count admission limit");
+
+    fi::ProcessorOptions options;
+    options.max_encoded_media_bytes = bytes.size() * 2 - 1;
+    auto cache = std::make_shared<fi::MediaPreprocessCache>(infernix::kDefaultMediaCacheBytes,
+                                                            infernix::kDefaultMediaLiveBytes);
+    fi::Processor processor(fixture_tokenizer(), thinking_toggle_template(), options,
+                            std::move(cache));
+    fi::ChatMessage internal_message;
+    internal_message.role = infernix::ChatRole::User;
+    for (std::size_t index = 0; index < 2; ++index) {
+        internal_message.parts.push_back(
+            fi::ChatPart::image(fi::MediaData{.bytes       = bytes,
+                                              .media_type  = "image/x-portable-pixmap",
+                                              .source_name = "byte-budget.ppm"}));
+    }
+    failures += check(throws_processor_budget([&] {
+                          (void)processor.process(std::vector<fi::ChatMessage>{internal_message});
+                      }),
+                      "processor did not enforce the aggregate encoded-media byte budget");
+
+    // The prompt's images together over the vision-token budget (4 tokens each against 5): the
+    // context-overflow form of the vision budget, counted to the item that crossed it (at least 8,
+    // so more than 7), which agent clients compact on; one item over Vision capacity stays a budget
+    // error.
+    fi::ProcessorOptions vision_options;
+    vision_options.max_vision_tokens = 5;
+    fi::Processor vision_budget(fixture_tokenizer(), thinking_toggle_template(), vision_options,
+                                std::make_shared<fi::MediaPreprocessCache>(infernix::kDefaultMediaCacheBytes,
+                                                                           infernix::kDefaultMediaLiveBytes));
+    bool overflow = false;
+    try {
+        (void)vision_budget.process(std::vector<fi::ChatMessage>{internal_message});
+    } catch (const fi::ProcessorError& error) {
+        const auto& details = error.context_length();
+        overflow = error.kind() == fi::ProcessorErrorKind::ContextLengthExceeded && details && details->vision &&
+                   !details->exact && details->prompt_tokens == 7 && details->max_context == 5;
+    }
+    failures += check(overflow, "an aggregate vision-token overflow was not a vision context overflow of 8 > 5");
+    return failures;
+}
+
+int test_multimodal_prompt_over_removed_32k_cap(const Frontend& frontend) {
+    const std::string long_text(40'000, 'x');
+    const infernix::MediaCacheSummary before_count = frontend.media_cache_summary();
+    const std::uint32_t counted =
+        frontend.count_tokens(image_text_input(gradient_ppm(), long_text, "long-context.ppm"));
+    const infernix::MediaCacheSummary after_count = frontend.media_cache_summary();
+    const auto prepared =
+        frontend.prepare(image_text_input(gradient_ppm(), long_text, "long-context.ppm"));
+    const auto& data = FrontendFactory::inspect(prepared);
+
+    int failures = check(counted > 32'768 && data.token_ids.size() == counted,
+                         "multimodal prompt retained the removed 32K frontend token cap");
+    failures += check(after_count.entries == before_count.entries &&
+                          after_count.live_bytes == before_count.live_bytes &&
+                          after_count.hits == before_count.hits &&
+                          after_count.misses == before_count.misses,
+                      "multimodal token counting mutated the prepared-media cache");
+    failures += check(data.has_media() && data.vision_items.size() == 1,
+                      "long multimodal prompt lost its Vision item");
+    return failures;
+}
+
+int test_attention_pairs_are_diagnostic(const Frontend& frontend) {
+    constexpr std::uint64_t kRemovedAttentionPairLimit = 128ULL * 1024ULL * 1024ULL;
+    const auto prepared =
+        frontend.prepare(image_text_input(block_ppm(2048, 1536, 127), {}, "large-grid.ppm"));
+    const auto& data = FrontendFactory::inspect(prepared);
+
+    int failures = check(data.prepare.attention_pairs > kRemovedAttentionPairLimit,
+                         "test image did not exceed the removed attention-pair threshold");
+    failures += check(data.prepare.raw_patches == 12'288 && data.prepare.vision_tokens == 3'072 &&
+                          data.vision_items.size() == 1,
+                      "large image did not retain its expected Vision geometry");
+    return failures;
+}
+
+int test_video_prepare(const Frontend& frontend) {
+    infernix::MessagePart video;
+    video.kind              = infernix::MessagePartKind::Media;
+    video.media.kind        = infernix::MediaKind::Video;
+    video.media.bytes       = gradient_ppm();
+    video.media.media_type  = "image/x-portable-pixmap";
+    video.media.source_name = "single-frame.ppm";
+    infernix::ChatMessage message;
+    message.role = infernix::ChatRole::User;
+    message.parts.push_back(std::move(video));
+    infernix::PromptInput input;
+    input.messages.push_back(std::move(message));
+
+    const infernix::MediaCacheSummary before_count = frontend.media_cache_summary();
+    const std::uint32_t counted                  = frontend.count_tokens(input);
+    const infernix::MediaCacheSummary after_count  = frontend.media_cache_summary();
+    auto prepared                                = frontend.prepare(std::move(input));
+    const auto& prepared_data                    = FrontendFactory::inspect(prepared);
+    int failures = check(prepared_data.vision_items.size() == 1 && prepared_data.has_media() &&
+                             prepared_data.token_ids.size() == counted,
+                         "video token counting and preparation geometry diverged");
+    failures += check(after_count.entries == before_count.entries &&
+                          after_count.live_bytes == before_count.live_bytes &&
+                          after_count.hits == before_count.hits &&
+                          after_count.misses == before_count.misses,
+                      "video token counting mutated the prepared-media cache");
+    if (!prepared_data.vision_items.empty()) {
+        const auto& item = prepared_data.vision_items.front();
+        failures +=
+            check(item.modality == infernix::models::qwen3_5::PromptModality::Video &&
+                      item.grid.temporal == 1 && item.grid.height == 4 && item.grid.width == 4 &&
+                      item.patch_count == 16 && item.content_digest == kGradientDigest &&
+                      item.timestamps.size() == 1 && item.timestamps.front() == 0.0 &&
+                      item.token_spans.size() == 1 && item.token_spans.front().count == 4,
+                  "video frontend temporal/grid/placeholder metadata is incorrect");
+    }
+    const std::span<const std::uint16_t> video_patches =
+        prepared_data.media_payloads.size() == 1 && prepared_data.media_payloads.front()
+            ? prepared_data.media_payloads.front()->span()
+            : std::span<const std::uint16_t>{};
+    failures += check(
+        video_patches.size() == 16 * 1536 && video_patches[0] == video_patches[256] &&
+            prepared_data.prepare.raw_patches == 16 && prepared_data.prepare.vision_tokens == 4 &&
+            prepared_data.prepare.media_cache_misses == 1 &&
+            prepared_data.prepare.media_cache_hits == 0 && prepared_data.identity.reusable,
+        "video frontend did not duplicate the odd temporal frame correctly");
+    return failures;
+}
+
+// Preparation publishes the hybrid prefix cache's lookup keys, which the Program's quote and
+// admission read instead of hashing the prompt again: one chained hash per full 64-token block,
+// as the prefix index computes it, and with media one Vision key per block that is zero before the
+// first image and tells apart images that render to the same placeholder tokens.
+int test_prefix_block_keys(const Frontend& frontend) {
+    namespace pc = infernix::runtime::prefix_cache;
+    std::vector<infernix::TokenId> tokens(200);
+    for (std::size_t index = 0; index < tokens.size(); ++index) {
+        tokens[index] = fixture_byte_token(static_cast<std::uint8_t>('a' + index % 26));
+    }
+    const auto text       = frontend.prepare_tokens(tokens);
+    const auto& text_data = FrontendFactory::inspect(text);
+    int failures          = check(
+        text_data.block_hashes.size() == 200 / pc::kBlockTokens && text_data.block_extras.empty() &&
+            text_data.block_hashes == pc::block_lookup_hashes(text_data.token_ids, {}),
+        "prepare_tokens did not publish the text prompt's block keys");
+
+    std::string before, after;
+    for (int index = 0; index < 160; ++index) {
+        before.push_back(static_cast<char>('a' + index % 26));
+        after.push_back(static_cast<char>('A' + index % 26));
+    }
+    const auto prepare_image = [&](std::vector<std::uint8_t> bytes) {
+        infernix::MessagePart image;
+        image.kind              = infernix::MessagePartKind::Media;
+        image.media.kind        = infernix::MediaKind::Image;
+        image.media.bytes       = std::move(bytes);
+        image.media.media_type  = "image/x-portable-pixmap";
+        image.media.source_name = "inline.ppm";
+        infernix::ChatMessage message;
+        message.role = infernix::ChatRole::User;
+        message.parts.push_back(infernix::MessagePart{
+            .kind = infernix::MessagePartKind::Text, .text = before, .media = {}});
+        message.parts.push_back(std::move(image));
+        message.parts.push_back(
+            infernix::MessagePart{.kind = infernix::MessagePartKind::Text, .text = after, .media = {}});
+        infernix::PromptInput input;
+        input.messages.push_back(std::move(message));
+        return frontend.prepare(std::move(input));
+    };
+    const auto gradient      = prepare_image(gradient_ppm());
+    const auto flat          = prepare_image(block_ppm(64, 64, 17));
+    const auto& first        = FrontendFactory::inspect(gradient);
+    const auto& second       = FrontendFactory::inspect(flat);
+    const std::size_t blocks = first.token_ids.size() / pc::kBlockTokens;
+    if (first.vision_items.size() != 1 || first.vision_items.front().token_spans.empty() ||
+        first.token_ids != second.token_ids) {
+        return failures + check(false, "block-key fixture: two same-sized images must render "
+                                       "to one token sequence with one Vision item");
+    }
+    const std::size_t image_begin = first.vision_items.front().token_spans.front().begin;
+    failures += check(image_begin >= pc::kBlockTokens && blocks > image_begin / pc::kBlockTokens,
+                      "block-key fixture: the image must follow a full block and precede one");
+    failures += check(
+        first.block_extras.size() == blocks && second.block_extras.size() == blocks &&
+            first.block_hashes == pc::block_lookup_hashes(first.token_ids, first.block_extras) &&
+            second.block_hashes == pc::block_lookup_hashes(second.token_ids, second.block_extras),
+        "prepare did not publish the media prompt's block keys");
+    const std::size_t checked =
+        std::min({blocks, first.block_extras.size(), second.block_extras.size()});
+    for (std::size_t block = 0; block < checked; ++block) {
+        const bool before_image = (block + 1) * pc::kBlockTokens <= image_begin;
+        failures += check(before_image
+                              ? first.block_extras[block] == 0 && second.block_extras[block] == 0 &&
+                                    first.block_hashes[block] == second.block_hashes[block]
+                              : first.block_extras[block] != 0 &&
+                                    first.block_extras[block] != second.block_extras[block],
+                          before_image ? "a block before the image carried a Vision key"
+                                       : "a block from the image on did not identify the image");
+    }
+    return failures;
+}
+
+int test_cross_round_stop(const Frontend& frontend) {
+    auto prompt = frontend.prepare_tokens({0});
+    infernix::StopPolicy stop;
+    stop.strings.push_back(infernix::StopString{.text = "STOP"});
+    auto session = frontend.make_output_session(prompt, stop);
+
+    const auto first_decision = session.preview_model(std::array<infernix::TokenId, 1>{1}, 2,
+                                                      infernix::FinishReason::OutputLimit);
+    int failures     = check(first_decision.accepted_tokens == 1 && !first_decision.finished(),
+                             "cross-round stop ended before the stop string was complete");
+    const auto first = session.commit_preview();
+    failures += check(channel_text(first, infernix::OutputChannel::Content) == "hello",
+                      "cross-round stop did not retain the ambiguous suffix");
+
+    const auto second_decision = session.preview_model(std::array<infernix::TokenId, 1>{2}, 1,
+                                                       infernix::FinishReason::OutputLimit);
+    failures += check(second_decision.accepted_tokens == 1 &&
+                          second_decision.finish_reason == infernix::FinishReason::StopString,
+                      "cross-round stop did not select the exact terminal token prefix");
+    const auto second = session.commit_preview();
+    failures += check(second.empty(), "stop marker or same-token suffix leaked to output");
+    failures += check(session.matched_stop_string() == std::optional<std::string>("STOP"),
+                      "terminal output session lost the matched stop declaration");
+    return failures;
+}
+
+int test_same_token_stop_priority(const Frontend& frontend) {
+    auto prompt = frontend.prepare_tokens({0});
+    infernix::StopPolicy stop;
+    stop.strings = {
+        infernix::StopString{.text = "tail", .include_in_output = true},
+        infernix::StopString{.text = "OPtail"},
+        infernix::StopString{.text = "OP", .include_in_output = true},
+    };
+    auto session        = frontend.make_output_session(prompt, stop);
+    const auto decision = session.preview_model(std::array<infernix::TokenId, 1>{2}, 2,
+                                                infernix::FinishReason::OutputLimit);
+    int failures        = check(decision.accepted_tokens == 1 &&
+                                    decision.finish_reason == infernix::FinishReason::StopString,
+                                "same-token stop strings did not select a terminal prefix");
+    const auto output   = session.commit_preview();
+    failures += check(output.empty(),
+                      "same-token stops did not prefer the earliest byte and declaration order");
+    return failures;
+}
+
+int test_terminal_flush(const Frontend& frontend) {
+    auto prompt = frontend.prepare_tokens({0});
+    infernix::StopPolicy stop;
+    stop.strings.push_back(infernix::StopString{.text = "STOP"});
+    auto session = frontend.make_output_session(prompt, stop);
+
+    const auto first_decision = session.preview_model(std::array<infernix::TokenId, 1>{1}, 2,
+                                                      infernix::FinishReason::OutputLimit);
+    int failures     = check(first_decision.accepted_tokens == 1 && !first_decision.finished(),
+                             "terminal flush setup unexpectedly finished");
+    const auto first = session.commit_preview();
+    failures += check(channel_text(first, infernix::OutputChannel::Content) == "hello",
+                      "terminal flush setup did not retain the possible stop suffix");
+
+    const auto terminal = session.preview_terminal(infernix::FinishReason::Cancelled);
+    failures += check(terminal.accepted_tokens == 0 &&
+                          terminal.finish_reason == infernix::FinishReason::Cancelled,
+                      "between-round terminal preview returned the wrong decision");
+    const auto flushed = session.commit_preview();
+    failures += check(channel_text(flushed, infernix::OutputChannel::Content) == "ST",
+                      "between-round terminal preview lost the pending stop suffix");
+    return failures;
+}
+
+// The Engine builds the constraint vocabulary index on a startup thread while requests may already
+// be arriving: concurrent warm-ups and a constrained request that races them share one build and
+// all succeed.
+int test_constraint_warm_up() {
+    const Frontend frontend = make_frontend(resources());
+    infernix::PromptInput input;
+    input.options.enable_thinking = false;
+    input.messages.push_back({.role  = infernix::ChatRole::User,
+                              .parts = {{.kind = infernix::MessagePartKind::Text, .text = "x"}}});
+    const auto prompt = frontend.prepare(input);
+
+    std::atomic<int> thrown{0};
+    std::vector<std::thread> warmers;
+    for (int index = 0; index < 2; ++index) {
+        warmers.emplace_back([&] {
+            try {
+                frontend.warm_constraints();
+            } catch (...) { ++thrown; }
+        });
+    }
+    auto session = frontend.make_output_session(prompt, {}, {}, {},
+                                                infernix::OutputConstraint::choice({"yes", "no"}));
+    for (std::thread& warmer : warmers) { warmer.join(); }
+    frontend.warm_constraints();
+    return check(thrown == 0 && session.constraint_observation().has_value(),
+                 "a constrained request racing the startup vocabulary warm-up failed");
+}
+
+int test_tools_and_json_output() {
+    const Frontend frontend = make_frontend(resources());
+    infernix::PromptInput input;
+    input.options.enable_thinking = false;
+    input.messages.push_back({.role  = infernix::ChatRole::User,
+                              .parts = {{.kind = infernix::MessagePartKind::Text, .text = "x"}}});
+    input.options.tool_jsons.push_back(
+        R"({"type":"function","function":{"name":"record","strict":true,"parameters":{"type":"object","properties":{"x":{"type":"string","const":"ready"}},"required":["x"],"additionalProperties":false}}})");
+    auto prompt     = frontend.prepare(input);
+    const auto body = infernix::OutputConstraint::json_schema(
+        R"({"type":"object","properties":{"text":{"const":"<tool_call>"}},"required":["text"],"additionalProperties":false})");
+    const std::string json = R"({"text":"<tool_call>"})";
+    const std::string call = "<tool_call>\n<function=record>\n<parameter=x>\nready\n</"
+                             "parameter>\n</function>\n</tool_call>";
+    infernix::ToolChoice choice;
+    choice.constraints = infernix::ToolConstraintMode::Automatic;
+    int failures       = 0;
+    auto required_choice = choice;
+    required_choice.mode = infernix::ToolChoiceMode::Required;
+    auto required_session =
+        frontend.make_output_session(prompt, {}, {}, {}, body, required_choice);
+    failures += check(required_session.branch_tool_token() < 0,
+                      "required tool choice activated combined branch gate");
+    for (const auto& text : {json, call}) {
+        auto session = frontend.make_output_session(prompt, {}, {}, {}, body, choice);
+        failures += check(session.branch_tool_token() >= 0,
+                          "combined output omitted branch gate token while undecided");
+        // A discarded alternative must not select the publication branch.
+        const auto alternative = fixture_tokenizer().encode(text == json ? call : json);
+        (void)session.preview_model(alternative, alternative.size() + 1,
+                                    infernix::FinishReason::OutputLimit);
+        session.discard_preview();
+        failures += check(session.constraint_observation()->branch ==
+                              infernix::ConstraintOutputBranch::Undecided &&
+                              session.branch_tool_token() >= 0,
+                          "discarded output selected a constraint branch or cleared gate");
+        const auto branch = text == json ? infernix::ConstraintOutputBranch::Content
+                                         : infernix::ConstraintOutputBranch::Tools;
+        std::string visible;
+        for (auto token : fixture_tokenizer().encode(text)) {
+            (void)session.preview_model(std::span(&token, 1), 1000,
+                                        infernix::FinishReason::OutputLimit);
+            visible += channel_text(session.commit_preview(), infernix::OutputChannel::Content);
+            failures += check(session.constraint_observation()->branch == branch &&
+                                  session.branch_tool_token() < 0,
+                              "committed incomplete output lost its branch or kept gate");
+        }
+        auto complete = session.constraint_observation();
+        failures += check(complete && complete->complete && !complete->terminated &&
+                              complete->branch == branch,
+                          "combined output lost complete-before-EOS state");
+        const auto eos = frontend.default_stop_policy().token_ids.front();
+        (void)session.preview_model(std::span(&eos, 1), 1, infernix::FinishReason::OutputLimit);
+        visible += channel_text(session.commit_preview(), infernix::OutputChannel::Content);
+        const auto observed = session.constraint_observation();
+        const auto calls    = session.take_tool_calls();
+        failures +=
+            check(observed->terminated &&
+                      observed->branch == (text == json ? infernix::ConstraintOutputBranch::Content
+                                                        : infernix::ConstraintOutputBranch::Tools),
+                  "combined output published the discarded branch");
+        failures +=
+            check(text == json ? visible == json && calls.empty()
+                               : visible.empty() && calls.size() == 1 && calls[0].name == "record",
+                  "JSON tool marker was parsed or actual tool framing leaked");
+    }
+    auto thinking_input                    = input;
+    thinking_input.options.enable_thinking = true;
+    auto thinking       = frontend.make_output_session(frontend.prepare(thinking_input), {}, {},
+                                                       {.budget = 1}, body, choice);
+    failures += check(thinking.branch_tool_token() >= 0,
+                      "combined thinking output omitted branch gate token");
+    const auto thought  = frontend.tokenize_text("x");
+    const auto boundary = thinking.preview_model(thought, 1000, infernix::FinishReason::OutputLimit);
+    failures +=
+        check(boundary.continuation == infernix::runtime::ContinuationAction::ApplyTargetControl,
+              "combined output lost the thinking budget");
+    (void)thinking.commit_preview();
+    failures += check(thinking.constraint_observation()->branch ==
+                              infernix::ConstraintOutputBranch::Undecided &&
+                          !thinking.constraint_observation()->complete,
+                      "reasoning selected or completed the JSON/tool branch");
+    const auto control = thinking.pending_control_tokens();
+    (void)thinking.preview_control(control, 1000);
+    thinking.discard_preview();
+    (void)thinking.preview_control(control, 1000);
+    (void)thinking.commit_preview();
+    const auto answer = fixture_tokenizer().encode(json);
+    (void)thinking.preview_model(answer, answer.size(), infernix::FinishReason::OutputLimit);
+    failures += check(
+        channel_text(thinking.commit_preview(), infernix::OutputChannel::Content) == json &&
+            thinking.constraint_observation()->complete &&
+            thinking.constraint_observation()->branch == infernix::ConstraintOutputBranch::Content &&
+            thinking.branch_tool_token() < 0,
+        "thinking control changed the combined output language");
+    input.options.continuation = infernix::PromptContinuationMode::ContinueFinalAssistant;
+    input.messages.push_back(
+        {.role  = infernix::ChatRole::Assistant,
+         .parts = {{.kind = infernix::MessagePartKind::Text, .text = "{\"text\":\""}}});
+    auto continued    = frontend.prepare(input);
+    auto session      = frontend.make_output_session(continued, {}, {}, {}, body, choice);
+    const auto suffix = fixture_tokenizer().encode("<tool_call>\"}");
+    (void)session.preview_model(suffix, suffix.size(), infernix::FinishReason::OutputLimit);
+    const auto visible = channel_text(session.commit_preview(), infernix::OutputChannel::Content);
+    failures += check(visible == "<tool_call>\"}" && session.take_tool_calls().empty() &&
+                          session.constraint_observation()->complete &&
+                          !session.constraint_observation()->terminated,
+                      "combined JSON continuation changed literal marker or length completion");
+    return failures;
+}
+
+int test_structured_tool_output() {
+    const Frontend frontend = make_frontend(resources());
+
+    infernix::ChatMessage message;
+    message.role = infernix::ChatRole::User;
+    message.parts.push_back(
+        infernix::MessagePart{.kind = infernix::MessagePartKind::Text, .text = "x", .media = {}});
+    infernix::PromptInput input;
+    input.messages.push_back(std::move(message));
+    input.options.enable_thinking = false;
+    input.options.tool_jsons.push_back(
+        R"({"type":"function","function":{"name":"TaskUpdate","parameters":{"type":"object","properties":{"taskId":{"type":"string"},"enabled":{"type":"boolean"},"count":{"type":"integer"}},"required":["taskId"]}}})");
+    auto prompt = frontend.prepare(std::move(input));
+    auto session =
+        frontend.make_output_session(prompt, {}, infernix::OutputOptions{.tool_name_max_length = 64});
+
+    const std::string generated =
+        "Calling.  \n<tool_call>\n<function=TaskUpdate>\n<parameter=taskId>\n1\n"
+        "</parameter>\n<parameter=enabled>\n\n</parameter>\n<parameter=count>\nmany\n"
+        "</parameter>\n</function>\n</tool_call>";
+    const std::vector<infernix::TokenId> tokens = fixture_tokenizer().encode(generated);
+    const auto decision = session.preview_model(tokens, static_cast<std::uint32_t>(tokens.size()),
+                                                infernix::FinishReason::OutputLimit);
+    int failures        = check(decision.finish_reason == infernix::FinishReason::OutputLimit,
+                                "tool output did not reach the terminal transaction");
+    const auto output   = session.commit_preview();
+    failures += check(channel_text(output, infernix::OutputChannel::Content) == "Calling.",
+                      "frontend did not hide the terminal tool-call suffix");
+    const std::vector<infernix::GeneratedToolCall> calls = session.take_tool_calls();
+    failures += check(calls.size() == 1 && calls.front().name == "TaskUpdate",
+                      "frontend did not publish the structured tool call");
+    failures += check(session.tool_call_parse_diagnostics() ==
+                          infernix::ToolCallParseDiagnostics{
+                              .marker_seen               = true,
+                              .structured_call_count     = 1,
+                              .empty_arguments_omitted   = 1,
+                              .schema_mismatch_arguments = 1,
+                              .fallback_reason = infernix::ToolCallParseFallbackReason::None,
+                          },
+                      "frontend did not retain tool-call parse diagnostics");
+    if (!calls.empty()) {
+        const nlohmann::json arguments = nlohmann::json::parse(calls.front().arguments_json);
+        failures += check(arguments.at("taskId").is_string() && arguments.at("taskId") == "1" &&
+                              !arguments.contains("enabled") && arguments.at("count") == "many",
+                          "frontend did not preserve normalized tool arguments");
+    }
+    return failures;
+}
+
+int test_tool_thinking_strips_leading_whitespace(const Frontend& frontend) {
+    infernix::PromptInput input;
+    input.options.enable_thinking = true;
+    input.options.tool_jsons.push_back(
+        R"({"type":"function","function":{"name":"TaskUpdate","parameters":{"type":"object","properties":{"taskId":{"type":"string"}},"required":["taskId"]}}})");
+    input.messages.push_back(
+        {.role  = infernix::ChatRole::User,
+         .parts = {{.kind = infernix::MessagePartKind::Text, .text = "x", .media = {}}}});
+    const auto prompt = frontend.prepare(std::move(input));
+
+    int failures = 0;
+    {
+        auto session = frontend.make_output_session(
+            prompt, {}, infernix::OutputOptions{.tool_name_max_length = 64});
+        std::vector<infernix::TokenId> thought = fixture_tokens("thought");
+        thought.push_back(kFixtureThinkCloseToken);
+        const auto after_close = fixture_tokens("\n\n  answer");
+        thought.insert(thought.end(), after_close.begin(), after_close.end());
+        (void)session.preview_model(thought, static_cast<std::uint32_t>(thought.size()),
+                                    infernix::FinishReason::OutputLimit);
+        const auto output = session.commit_preview();
+        failures += check(channel_text(output, infernix::OutputChannel::Reasoning) == "thought" &&
+                              channel_text(output, infernix::OutputChannel::Content) == "answer",
+                          "unconstrained tool content did not strip leading whitespace after thinking");
+    }
+    {
+        auto session = frontend.make_output_session(
+            prompt, {}, infernix::OutputOptions{.tool_name_max_length = 64});
+        std::vector<infernix::TokenId> seq = fixture_tokens("thought");
+        seq.push_back(kFixtureThinkCloseToken);
+        const auto spaces = fixture_tokens("\n\n  ");
+        seq.insert(seq.end(), spaces.begin(), spaces.end());
+        const auto call_tokens = fixture_tokenizer().encode(
+            "<tool_call>\n<function=TaskUpdate>\n<parameter=taskId>\n1\n</parameter>\n</function>\n"
+            "</tool_call>");
+        seq.insert(seq.end(), call_tokens.begin(), call_tokens.end());
+        (void)session.preview_model(seq, static_cast<std::uint32_t>(seq.size()),
+                                    infernix::FinishReason::OutputLimit);
+        const auto output = session.commit_preview();
+        const auto calls  = session.take_tool_calls();
+        failures += check(channel_text(output, infernix::OutputChannel::Content).empty() &&
+                              calls.size() == 1 && calls.front().name == "TaskUpdate",
+                          "stripping leading spaces before constrained tool call broke call parsing");
+    }
+    return failures;
+}
+
+// A deferred declaration joins the output contract after the listed tools but never the prompt:
+// the tokens equal those of the listed tools alone, and a call to it parses under the default
+// (constrained) tool contract.
+int test_deferred_tool_declarations() {
+    const Frontend frontend = make_frontend(resources());
+    infernix::PromptInput listed;
+    listed.options.enable_thinking = false;
+    listed.messages.push_back({.role  = infernix::ChatRole::User,
+                               .parts = {{.kind = infernix::MessagePartKind::Text, .text = "x"}}});
+    listed.options.tool_jsons.push_back(
+        R"({"type":"function","function":{"name":"listed","parameters":{"type":"object","properties":{}}}})");
+    infernix::PromptInput deferred = listed;
+    deferred.options.deferred_tool_jsons.push_back(
+        R"({"type":"function","function":{"name":"later","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}})");
+    const auto listed_prompt   = frontend.prepare(listed);
+    const auto deferred_prompt = frontend.prepare(deferred);
+    int failures               = check(FrontendFactory::inspect(listed_prompt).token_ids ==
+                                           FrontendFactory::inspect(deferred_prompt).token_ids,
+                                       "a deferred declaration changed the prompt tokens");
+
+    auto session = frontend.make_output_session(deferred_prompt, {},
+                                                infernix::OutputOptions{.tool_name_max_length = 64});
+    const std::string generated =
+        "<tool_call>\n<function=later>\n<parameter=city>\nParis\n</parameter>\n</function>\n"
+        "</tool_call>";
+    const std::vector<infernix::TokenId> tokens = fixture_tokenizer().encode(generated);
+    (void)session.preview_model(tokens, static_cast<std::uint32_t>(tokens.size()),
+                                infernix::FinishReason::OutputLimit);
+    (void)session.commit_preview();
+    const std::vector<infernix::GeneratedToolCall> calls = session.take_tool_calls();
+    failures += check(calls.size() == 1 && calls.front().name == "later" &&
+                          nlohmann::json::parse(calls.front().arguments_json).at("city") == "Paris",
+                      "a call to a deferred declaration was not parsed");
+    return failures;
+}
+
+int test_reasoning_split(const Frontend& frontend) {
+    infernix::ChatMessage message;
+    message.role = infernix::ChatRole::User;
+    message.parts.push_back(
+        infernix::MessagePart{.kind = infernix::MessagePartKind::Text, .text = "x", .media = {}});
+    infernix::PromptInput input;
+    input.messages.push_back(std::move(message));
+    input.options.continuation    = infernix::PromptContinuationMode::NewAssistantTurn;
+    input.options.enable_thinking = true;
+    auto prompt                   = frontend.prepare(std::move(input));
+
+    auto canonical_session = frontend.make_output_session(prompt, {});
+    const std::vector<infernix::TokenId> canonical_tokens =
+        fixture_tokenizer().encode("thought\n</think>\n\n");
+    const auto canonical = canonical_session.preview_model(
+        canonical_tokens, static_cast<std::uint32_t>(canonical_tokens.size() + 1U),
+        infernix::FinishReason::OutputLimit);
+    int failures =
+        check(canonical.accepted_tokens == canonical_tokens.size() && !canonical.finished() &&
+                  canonical.prefix_execution_split_after == canonical_tokens.size(),
+              "canonical reasoning close did not publish its exact token execution frontier");
+    (void)canonical_session.commit_preview();
+
+    // Tokens 3 and 4 spell "thought</think>\n\nanswer" without the close token: still reasoning.
+    auto session = frontend.make_output_session(prompt, {});
+    const std::array<infernix::TokenId, 2> tokens{3, 4};
+    const auto decision = session.preview_model(tokens, 2, infernix::FinishReason::OutputLimit);
+    failures += check(decision.accepted_tokens == 2 &&
+                          decision.finish_reason == infernix::FinishReason::OutputLimit &&
+                          !decision.prefix_execution_split_after,
+                      "a close spelled across ordinary tokens produced an execution frontier");
+    const auto output = session.commit_preview();
+    failures += check(channel_text(output, infernix::OutputChannel::Reasoning) ==
+                              "thought</think>\n\nanswer" &&
+                          channel_text(output, infernix::OutputChannel::Content).empty(),
+                      "a close spelled across ordinary tokens ended the reasoning");
+    failures += check(session.reasoning_tokens() == 2,
+                      "reasoning token usage did not count accepted reasoning tokens exactly");
+
+    // The close token splits the channels and drops the answer's leading separator.
+    auto closed = frontend.make_output_session(prompt, {});
+    std::vector<infernix::TokenId> close_tokens = fixture_tokens("thought");
+    close_tokens.push_back(kFixtureThinkCloseToken);
+    const auto answer = fixture_tokens("\n\nanswer");
+    close_tokens.insert(close_tokens.end(), answer.begin(), answer.end());
+    (void)closed.preview_model(close_tokens, static_cast<std::uint32_t>(close_tokens.size()),
+                               infernix::FinishReason::OutputLimit);
+    const auto closed_output = closed.commit_preview();
+    failures += check(channel_text(closed_output, infernix::OutputChannel::Reasoning) == "thought" &&
+                          channel_text(closed_output, infernix::OutputChannel::Content) == "answer",
+                      "the close token did not split reasoning and content");
+    failures += check(closed.reasoning_tokens() == 8,
+                      "reasoning usage did not end with the close token");
+    return failures;
+}
+
+infernix::models::qwen3_5::PreparedPrompt thinking_prompt(const Frontend& frontend) {
+    infernix::ChatMessage message;
+    message.role = infernix::ChatRole::User;
+    message.parts.push_back(
+        infernix::MessagePart{.kind = infernix::MessagePartKind::Text, .text = "x", .media = {}});
+    infernix::PromptInput input;
+    input.messages.push_back(std::move(message));
+    input.options.continuation    = infernix::PromptContinuationMode::NewAssistantTurn;
+    input.options.enable_thinking = true;
+    return frontend.prepare(std::move(input));
+}
+
+template <class Callable>
+bool throws_request_output_error(Callable&& callable) {
+    try {
+        callable();
+    } catch (const infernix::runtime::RequestOutputError&) { return true; } catch (...) {}
+    return false;
+}
+
+int test_constrained_thinking_control(const Frontend& frontend) {
+    const auto grammar = infernix::OutputConstraint::grammar("root ::= \" yes\"");
+    // The budget closes the thinking with the control, whose framing never reaches the content.
+    auto session = frontend.make_output_session(thinking_prompt(frontend), {}, {}, {.budget = 1},
+                                                grammar);
+    const auto decision =
+        session.preview_model(frontend.tokenize_text("x"), 512, infernix::FinishReason::OutputLimit);
+    int failures =
+        check(decision.continuation == infernix::runtime::ContinuationAction::ApplyTargetControl,
+              "the constrained thinking budget did not request its control");
+    (void)session.commit_preview();
+    const auto control = session.pending_control_tokens();
+    if (control.empty()) return failures + check(false, "constrained thinking control is missing");
+    (void)session.preview_control(control, 512);
+    auto closed = session.commit_preview();
+    failures += check(channel_text(closed, infernix::OutputChannel::Content).empty(),
+                      "thinking framing leaked into constrained content");
+    (void)session.preview_model(frontend.tokenize_text(" yes"), 512,
+                                infernix::FinishReason::OutputLimit);
+    failures +=
+        check(channel_text(session.commit_preview(), infernix::OutputChannel::Content) == " yes",
+              "constrained content lost its leading space after thinking");
+
+    // The model's close token without a line break before it closes the constrained thinking
+    // (so no budget control is due), and the grammar then requires exactly the separator.
+    auto natural = frontend.make_output_session(thinking_prompt(frontend), {}, {}, {.budget = 2},
+                                                grammar);
+    std::vector<infernix::TokenId> thought = fixture_tokens("x");
+    thought.push_back(kFixtureThinkCloseToken);
+    const auto close = natural.preview_model(thought, 512, infernix::FinishReason::OutputLimit);
+    failures += check(close.continuation == infernix::runtime::ContinuationAction::Decode &&
+                          !close.finished(),
+                      "the constrained close token left the thinking open");
+    const auto thought_output = natural.commit_preview();
+    failures += check(channel_text(thought_output, infernix::OutputChannel::Reasoning) == "x" &&
+                          channel_text(thought_output, infernix::OutputChannel::Content).empty(),
+                      "the constrained close token was published");
+    failures += check(throws_request_output_error([&] {
+                          (void)natural.preview_model(frontend.tokenize_text(" yes"), 512,
+                                                      infernix::FinishReason::OutputLimit);
+                      }),
+                      "the grammar admitted content without the close separator");
+    natural.discard_preview();
+    (void)natural.preview_model(fixture_tokens("\n\n yes"), 512, infernix::FinishReason::OutputLimit);
+    failures +=
+        check(channel_text(natural.commit_preview(), infernix::OutputChannel::Content) == " yes",
+              "the separator after the close token was published or the content lost its space");
+
+    // The close spelled with ordinary tokens is reasoning for both the grammar and the decoder.
+    auto spelled = frontend.make_output_session(thinking_prompt(frontend), {}, {}, {}, grammar);
+    (void)spelled.preview_model(fixture_tokens("x</think>\n\n yes"), 512,
+                                infernix::FinishReason::OutputLimit);
+    const auto spelled_output = spelled.commit_preview();
+    failures += check(channel_text(spelled_output, infernix::OutputChannel::Content).empty() &&
+                          channel_text(spelled_output, infernix::OutputChannel::Reasoning) ==
+                              "x</think>\n\n yes" &&
+                          !spelled.constraint_observation()->complete,
+                      "a close spelled with ordinary tokens ended the constrained thinking");
+    return failures;
+}
+
+// A token the grammar refuses fails only its request: the Engine releases that row and keeps
+// serving, so the refusal must surface as a request-scoped runtime::RequestOutputError.
+int test_grammar_refusal_is_request_scoped(const Frontend& frontend) {
+    auto prompt  = thinking_prompt(frontend);
+    auto session = frontend.make_output_session(
+        prompt, {}, {}, {.budget = 1}, infernix::OutputConstraint::grammar("root ::= \" yes\""));
+    (void)session.preview_model(frontend.tokenize_text("x"), 512, infernix::FinishReason::OutputLimit);
+    (void)session.commit_preview();
+    (void)session.preview_control(session.pending_control_tokens(), 512);
+    (void)session.commit_preview();
+    int failures = 0;
+    bool request_scoped = false;
+    try {
+        (void)session.preview_model(frontend.tokenize_text(" no"), 512,
+                                    infernix::FinishReason::OutputLimit);
+    } catch (const infernix::runtime::RequestOutputError&) {
+        request_scoped = true;
+    } catch (...) {}
+    failures += check(request_scoped, "a refused grammar token did not fail only its request");
+    session.discard_preview();
+    (void)session.preview_model(frontend.tokenize_text(" yes"), 512,
+                                infernix::FinishReason::OutputLimit);
+    failures +=
+        check(channel_text(session.commit_preview(), infernix::OutputChannel::Content) == " yes",
+              "a refused token left tentative grammar state behind");
+    return failures;
+}
+
+int test_constrained_tool_disagreement_is_request_scoped(const Frontend& frontend) {
+    int failures = 0;
+    const std::string schema =
+        R"({"type":"function","function":{"name":"save_doc","strict":true,"parameters":{"type":"object","properties":{"doc":{"type":"string"},"footer":{"type":"string"}},"required":["doc","footer"],"additionalProperties":false}}})";
+    infernix::ToolChoice choice;
+    choice.mode          = infernix::ToolChoiceMode::Required;
+    choice.allowed_names = std::vector<std::string>{"save_doc"};
+
+    // Strict 2-param call missing required `footer` yields no premature call when interrupted
+    // before </tool_call>, and throws request-scoped RequestOutputError at grammar preview time
+    // if closed early at </tool_call> (decoder-level finish() disagreement is covered separately in
+    // test_tool_call_parser.cpp and infernix_engine_output_error_test).
+    {
+        infernix::PromptInput input;
+        input.options.enable_thinking = false;
+        input.options.tool_jsons.push_back(schema);
+        input.messages.push_back(
+            {.role  = infernix::ChatRole::User,
+             .parts = {{.kind = infernix::MessagePartKind::Text, .text = "x", .media = {}}}});
+        const auto prompt = frontend.prepare(std::move(input));
+        auto session      = frontend.make_output_session(
+            prompt, {}, infernix::OutputOptions{.tool_name_max_length = 64}, {}, {}, choice);
+        const auto truncated = fixture_tokenizer().encode(
+            "<tool_call>\n<function=save_doc>\n<parameter=doc>\nonly_doc\n</parameter>\n");
+        (void)session.preview_model(truncated, static_cast<std::uint32_t>(truncated.size()),
+                                    infernix::FinishReason::OutputLimit);
+        (void)session.commit_preview();
+        failures += check(session.take_tool_calls().empty(),
+                          "interrupted 2-param call published a premature call");
+
+        auto eos_session = frontend.make_output_session(
+            prompt, {}, infernix::OutputOptions{.tool_name_max_length = 64}, {}, {}, choice);
+        const auto closed_early = fixture_tokenizer().encode(
+            "<tool_call>\n<function=save_doc>\n<parameter=doc>\nonly_doc\n</parameter>\n</function>\n"
+            "</tool_call>");
+        failures += check(throws_request_output_error([&] {
+                              (void)eos_session.preview_model(
+                                  closed_early, static_cast<std::uint32_t>(closed_early.size() + 10),
+                                  infernix::FinishReason::OutputLimit);
+                              (void)eos_session.commit_preview();
+                          }),
+                          "early close missing required parameter did not throw RequestOutputError");
+    }
+
+    // Overrun past `</tool_call>` on a strict single-parameter tool throws request-scoped
+    // RequestOutputError at grammar preview time, never emits `</parameter>` in streamed tool-call
+    // deltas, and recovers cleanly to a valid single call via discard_preview() + EOS.
+    {
+        const std::string single_schema =
+            R"({"type":"function","function":{"name":"save_one","strict":true,"parameters":{"type":"object","properties":{"x":{"type":"string"}},"required":["x"],"additionalProperties":false}}})";
+        infernix::ToolChoice single_choice;
+        single_choice.mode          = infernix::ToolChoiceMode::Required;
+        single_choice.parallel      = false;
+        single_choice.allowed_names = std::vector<std::string>{"save_one"};
+
+        infernix::PromptInput input;
+        input.options.enable_thinking = false;
+        input.options.tool_jsons.push_back(single_schema);
+        input.messages.push_back(
+            {.role  = infernix::ChatRole::User,
+             .parts = {{.kind = infernix::MessagePartKind::Text, .text = "x", .media = {}}}});
+        const auto prompt = frontend.prepare(std::move(input));
+
+        for (const std::string& overrun :
+             {std::string("<tool_call>\n<function=save_one>\n<parameter=x>\nA\n</parameter>\n"
+                          "</function>\n</tool_call>\n{\"fake\": 1}"),
+              std::string("<tool_call>\n<function=save_one>\n<parameter=x>\nA\n</parameter>\n"
+                          "</function>\n</tool_call>\n{\"fake\": 1}\n</parameter>\n</function>\n</tool_call>")}) {
+            auto session = frontend.make_output_session(
+                prompt, {}, infernix::OutputOptions{.tool_name_max_length = 64}, {}, {}, single_choice);
+            auto tokens = fixture_tokenizer().encode(overrun);
+            tokens.push_back(6);
+            std::string streamed_args;
+            const bool threw = throws_request_output_error([&] {
+                for (std::size_t at = 0; at < tokens.size(); ++at) {
+                    (void)session.preview_model(std::span<const infernix::TokenId>(&tokens[at], 1),
+                                                static_cast<std::uint32_t>(tokens.size() + 10),
+                                                infernix::FinishReason::OutputLimit);
+                    const auto out = session.commit_preview();
+                    for (const auto& delta : out.tool_calls()) { streamed_args += delta.arguments; }
+                }
+            });
+            failures += check(threw, "OutputSession accepted overrun past </tool_call>");
+            failures += check(streamed_args.find("</parameter>") == std::string::npos,
+                              "OutputSession streamed </parameter> in tool-call delta");
+        }
+
+        // Verify discard_preview() + clean EOS recovery after a rejected overrun token.
+        auto recovery = frontend.make_output_session(
+            prompt, {}, infernix::OutputOptions{.tool_name_max_length = 64}, {}, {}, single_choice);
+        const auto clean_tokens = fixture_tokenizer().encode(
+            "<tool_call>\n<function=save_one>\n<parameter=x>\nA\n</parameter>\n</function>\n</tool_call>");
+        (void)recovery.preview_model(clean_tokens, static_cast<std::uint32_t>(clean_tokens.size() + 10),
+                                     infernix::FinishReason::OutputLimit);
+        const auto mid = recovery.commit_preview();
+        std::string recovery_args;
+        for (const auto& delta : mid.tool_calls()) { recovery_args += delta.arguments; }
+
+        const auto bad_tail = fixture_tokenizer().encode("\n{\"fake\": 1}");
+        failures += check(throws_request_output_error([&] {
+                              (void)recovery.preview_model(
+                                  std::span<const infernix::TokenId>(bad_tail.data(), 1), 10,
+                                  infernix::FinishReason::OutputLimit);
+                          }),
+                          "OutputSession accepted post-</tool_call> overrun token");
+        recovery.discard_preview();
+
+        const std::array<infernix::TokenId, 1> eos{6};
+        const auto eos_decision =
+            recovery.preview_model(eos, 10, infernix::FinishReason::OutputLimit);
+        failures += check(eos_decision.finish_reason == infernix::FinishReason::StopToken,
+                          "OutputSession did not reach StopToken after discarding overrun token");
+        const auto end_out = recovery.commit_preview();
+        for (const auto& delta : end_out.tool_calls()) { recovery_args += delta.arguments; }
+        const auto calls = recovery.take_tool_calls();
+        failures += check(calls.size() == 1 && calls[0].name == "save_one" &&
+                              nlohmann::json::parse(calls[0].arguments_json) ==
+                                  nlohmann::json{{"x", "A"}} &&
+                              nlohmann::json::parse(recovery_args) ==
+                                  nlohmann::json::parse(calls[0].arguments_json) &&
+                              recovery_args.find("</parameter>") == std::string::npos,
+                          "OutputSession discard_preview recovery failed after overrun refusal");
+    }
+    return failures;
+}
+
+// Publishes `tokens` through a fresh session in rounds of `round` tokens (the whole output as one
+// round when zero) and returns the concatenated (reasoning, content) and the calls as
+// "name arguments".
+struct Published {
+    std::string reasoning;
+    std::string content;
+    std::vector<std::string> calls;
+
+    bool operator==(const Published&) const = default;
+};
+
+template <class MakeSession>
+Published publish_rounds(MakeSession&& make_session, const std::vector<infernix::TokenId>& tokens,
+                         std::size_t round) {
+    auto session = make_session();
+    Published published;
+    const std::size_t width = round == 0 ? tokens.size() : round;
+    auto budget             = static_cast<std::uint32_t>(tokens.size());
+    for (std::size_t at = 0; at < tokens.size(); at += width) {
+        const std::size_t count = std::min(width, tokens.size() - at);
+        const auto decision     = session.preview_model(
+            std::span<const infernix::TokenId>(tokens.data() + at, count), budget,
+            infernix::FinishReason::OutputLimit);
+        budget -= decision.accepted_tokens;
+        const auto output = session.commit_preview();
+        published.reasoning += channel_text(output, infernix::OutputChannel::Reasoning);
+        published.content += channel_text(output, infernix::OutputChannel::Content);
+        if (decision.finished()) { break; }
+    }
+    for (const auto& call : session.take_tool_calls()) {
+        published.calls.push_back(call.name + " " + call.arguments_json);
+    }
+    return published;
+}
+
+// The reasoning ends at the model's close token wherever it appears, with or without a line break
+// after it; the close spelled with ordinary tokens, in one token or across several, stays reasoning.
+// Every split of the output into decode rounds publishes the same channels.
+int test_reasoning_close_by_token_identity(const Frontend& frontend) {
+    const auto make_session = [&] { return frontend.make_output_session(thinking_prompt(frontend), {}); };
+    int failures            = 0;
+
+    std::vector<infernix::TokenId> tokens = fixture_tokens("discussing the </think>\n\ntag.\n");
+    tokens.push_back(kFixtureThinkCloseToken);
+    const auto answer = fixture_tokens("'; the answer");
+    tokens.insert(tokens.end(), answer.begin(), answer.end());
+    const Published whole = publish_rounds(make_session, tokens, 0);
+    failures += check(whole.reasoning == "discussing the </think>\n\ntag.\n" &&
+                          whole.content == "'; the answer",
+                      "the reasoning did not end exactly at the close token");
+    for (const std::size_t round : {1U, 2U, 3U, 7U}) {
+        failures += check(publish_rounds(make_session, tokens, round) == whole,
+                          "decode rounds changed the reasoning/content split");
+    }
+
+    // Only the token closes: a quoted close spelled with ordinary tokens that is followed by a line
+    // break, even at the end of the turn, stays reasoning.
+    const auto spelled = fixture_tokens("the tag </think>\n\nis framing\n</think>");
+    for (const std::size_t round : {0U, 1U}) {
+        const Published open = publish_rounds(make_session, spelled, round);
+        failures += check(open.reasoning == "the tag </think>\n\nis framing\n</think>" &&
+                              open.content.empty(),
+                          "a close spelled with ordinary tokens ended the reasoning");
+    }
+    return failures;
+}
+
+// The request log's model_thinking_tokens counts the model's thinking without a budget too
+// (upstream Neroued/ninfer#373): the thinking and its close, as the presentation decoder counts
+// reasoning tokens, never the whole answer.
+int test_thinking_tokens_without_budget(const Frontend& frontend) {
+    auto prompt  = thinking_prompt(frontend);
+    auto session = frontend.make_output_session(prompt, {});
+    const std::vector<infernix::TokenId> thought = fixture_tokens("weighing it up");
+    std::vector<infernix::TokenId> tokens        = thought;
+    const auto answer                            = fixture_tokens("\n\nanswer");
+    tokens.push_back(kFixtureThinkCloseToken);
+    tokens.insert(tokens.end(), answer.begin(), answer.end());
+    (void)session.preview_model(tokens, 64, infernix::FinishReason::OutputLimit);
+    (void)session.commit_preview();
+    const infernix::ThinkingBudgetStats stats = session.thinking_stats();
+    return check(!stats.configured_budget &&
+                     stats.model_thinking_tokens >= thought.size() + 1U &&
+                     stats.model_thinking_tokens < tokens.size() &&
+                     stats.model_thinking_tokens == session.reasoning_tokens() &&
+                     stats.injected_tokens == 0 && !stats.applied,
+                 "thinking tokens were not counted without a thinking budget");
+}
+
+int test_reasoning_close_resolves_at_terminal(const Frontend& frontend) {
+    auto prompt  = thinking_prompt(frontend);
+    auto session = frontend.make_output_session(prompt, {});
+
+    std::vector<infernix::TokenId> tokens = fixture_tokens("done thinking");
+    tokens.push_back(kFixtureThinkCloseToken);
+    const auto decision = session.preview_model(tokens, static_cast<std::uint32_t>(tokens.size()),
+                                                infernix::FinishReason::OutputLimit);
+    const auto output   = session.commit_preview();
+
+    int failures = 0;
+    failures += check(decision.accepted_tokens == tokens.size() &&
+                          decision.finish_reason == infernix::FinishReason::OutputLimit,
+                      "the implicit terminal close changed the round decision");
+    failures += check(channel_text(output, infernix::OutputChannel::Reasoning) == "done thinking" &&
+                          channel_text(output, infernix::OutputChannel::Content).empty(),
+                      "the implicit terminal close was published into reasoning");
+    return failures;
+}
+
+// The thinking budget follows the same close: the spelling from ordinary tokens leaves the thinking
+// open and the budget applies; the close token ends it even with no line break after it.
+int test_thinking_budget_follows_close_token(const Frontend& frontend) {
+    std::vector<infernix::TokenId> spelled = fixture_tokens("x</think>x");
+    auto open_session = frontend.make_output_session(
+        thinking_prompt(frontend), {}, {},
+        infernix::ThinkingControlOptions{.budget = static_cast<std::uint32_t>(spelled.size())});
+    const auto open_decision =
+        open_session.preview_model(spelled, 64, infernix::FinishReason::OutputLimit);
+    const auto open_output = open_session.commit_preview();
+
+    int failures = 0;
+    failures +=
+        check(!open_decision.finished() &&
+                  open_decision.continuation == infernix::runtime::ContinuationAction::ApplyTargetControl,
+              "a close spelled with ordinary tokens suppressed the thinking budget control");
+    failures += check(channel_text(open_output, infernix::OutputChannel::Reasoning) == "x</think>x" &&
+                          channel_text(open_output, infernix::OutputChannel::Content).empty(),
+                      "a close spelled with ordinary tokens left the reasoning channel");
+
+    auto closed_session = frontend.make_output_session(
+        thinking_prompt(frontend), {}, {}, infernix::ThinkingControlOptions{.budget = 3});
+    const std::vector<infernix::TokenId> tokens{0, kFixtureThinkCloseToken, 0};
+    const auto closed_decision =
+        closed_session.preview_model(tokens, 10, infernix::FinishReason::OutputLimit);
+    const auto closed_output = closed_session.commit_preview();
+    failures += check(!closed_decision.finished() &&
+                          closed_decision.continuation == infernix::runtime::ContinuationAction::Decode &&
+                          closed_session.pending_control_tokens().empty() &&
+                          closed_session.thinking_stats().model_thinking_tokens == 2,
+                      "the close token without a line break left the thinking budget armed");
+    failures += check(channel_text(closed_output, infernix::OutputChannel::Reasoning) == "x" &&
+                          channel_text(closed_output, infernix::OutputChannel::Content) == "x",
+                      "the close token without a line break did not split the channels");
+    return failures;
+}
+
+int test_tool_marker_after_quoted_marker() {
+    const Frontend frontend = make_frontend(resources());
+
+    infernix::ChatMessage message;
+    message.role = infernix::ChatRole::User;
+    message.parts.push_back(
+        infernix::MessagePart{.kind = infernix::MessagePartKind::Text, .text = "x", .media = {}});
+    infernix::PromptInput input;
+    input.messages.push_back(std::move(message));
+    input.options.enable_thinking = false;
+    input.options.tool_jsons.push_back(
+        R"({"type":"function","function":{"name":"bash","parameters":{"type":"object","properties":{"command":{"type":"string"}}}}})");
+    auto prompt = frontend.prepare(std::move(input));
+    // Under e64370814, Automatic uses the lazy constrained grammar: ordinary text tokens keep a
+    // spelled marker as content, while kFixtureToolCallToken opens the constrained call format.
+    infernix::ToolChoice auto_calls;
+    auto_calls.constraints = infernix::ToolConstraintMode::Automatic;
+    auto session           = frontend.make_output_session(
+        prompt, {}, infernix::OutputOptions{.tool_name_max_length = 64}, {}, {}, auto_calls);
+
+    const std::string quoted =
+        "<tool_call>\\n<function=shell>\\n<function=command>\\nbroken\\n</parameter>\\n"
+        "</function>\\n</tool_call>";
+    const std::string call_text =
+        "<tool_call>\n<function=bash>\n<parameter=command>\necho ok\n</parameter>\n</function>\n"
+        "</tool_call>";
+    std::vector<infernix::TokenId> tokens =
+        fixture_tokens("The failure looked like " + quoted + "\nThen the real call:\n");
+    const std::vector<infernix::TokenId> real_call = fixture_tokenizer().encode(call_text);
+    tokens.insert(tokens.end(), real_call.begin(), real_call.end());
+    const auto decision = session.preview_model(tokens, static_cast<std::uint32_t>(tokens.size()),
+                                                infernix::FinishReason::OutputLimit);
+    const auto output   = session.commit_preview();
+    const std::vector<infernix::GeneratedToolCall> calls = session.take_tool_calls();
+
+    int failures = 0;
+    failures += check(session.constrained(), "Automatic tool choice did not enable the lazy grammar");
+    failures += check(decision.finish_reason == infernix::FinishReason::OutputLimit &&
+                          calls.size() == 1 && calls.front().name == "bash",
+                      "a quoted malformed marker demoted the following real tool call");
+    if (calls.size() == 1) {
+        const nlohmann::json arguments = nlohmann::json::parse(calls.front().arguments_json);
+        failures += check(arguments.at("command") == "echo ok",
+                          "the recovered tool call lost its arguments");
+    }
+    failures += check(channel_text(output, infernix::OutputChannel::Content) ==
+                          "The failure looked like " + quoted + "\nThen the real call:",
+                      "the quoted marker was not preserved as ordinary content");
+    // Emitting kFixtureToolCallToken followed by an undeclared function violates the lazy grammar.
+    auto bad_session = frontend.make_output_session(
+        prompt, {}, infernix::OutputOptions{.tool_name_max_length = 64}, {}, {}, auto_calls);
+    const std::vector<infernix::TokenId> bad_tokens =
+        fixture_tokenizer().encode("The failure looked like " + quoted);
+    failures += check(throws_request_output_error([&] {
+                          (void)bad_session.preview_model(
+                              bad_tokens, static_cast<std::uint32_t>(bad_tokens.size()),
+                              infernix::FinishReason::OutputLimit);
+                      }),
+                      "undeclared tool call after kFixtureToolCallToken did not throw RequestOutputError");
+    return failures;
+}
+
+// The reasoning-loop guard through a real output session: thinking that keeps rewriting one
+// verification pass fires the guard at a check boundary (Stop ends the request; Conclude requests
+// the thinking-close control, after which the model answers in content); varied thinking and Off
+// never fire; Conclude without room for the control and one more token stops instead.
+int test_reasoning_loop_guard(const Frontend& frontend) {
+    std::string varied;
+    unsigned state = 7;
+    for (int s = 0; s < 260; ++s) {
+        state = state * 1103515245U + 12345U;
+        varied += "step " + std::to_string(s) + " checks value " + std::to_string((state >> 8) % 9973) +
+                  " against bound " + std::to_string((state >> 4) % 811) + ". ";
+    }
+    std::string looping = varied;
+    for (int i = 0; i < 60; ++i) {
+        looping += "Wait, let me double-check the case where the list is empty. Then the function returns "
+                   "zero, which matches the expected output, so that case is fine. ";
+    }
+    const std::vector<infernix::TokenId> loop_tokens   = fixture_tokenizer().encode(looping);
+    const std::vector<infernix::TokenId> varied_tokens = fixture_tokenizer().encode(varied + varied);
+    constexpr std::size_t kRound = 200;
+
+    // Feeds `tokens` in rounds until a decision ends or asks for control; returns that decision.
+    const auto run = [&](auto& session, const std::vector<infernix::TokenId>& tokens, std::uint32_t budget) {
+        infernix::runtime::OutputDecision last{};
+        for (std::size_t at = 0; at < tokens.size(); at += kRound) {
+            const std::size_t n = std::min(kRound, tokens.size() - at);
+            last = session.preview_model(std::span<const infernix::TokenId>(tokens.data() + at, n), budget,
+                                         infernix::FinishReason::OutputLimit);
+            (void)session.commit_preview();
+            budget -= last.accepted_tokens;
+            if (last.finished() || last.continuation == infernix::runtime::ContinuationAction::ApplyTargetControl) {
+                break;
+            }
+        }
+        return last;
+    };
+
+    int failures = 0;
+    {
+        auto session = frontend.make_output_session(thinking_prompt(frontend), {}, {},
+                                                    infernix::ThinkingControlOptions{.loop = infernix::ReasoningLoopAction::Stop});
+        const auto decision = run(session, loop_tokens, 1'000'000);
+        const auto stats    = session.thinking_stats();
+        failures += check(decision.finish_reason == infernix::FinishReason::OutputLimit && stats.loop_detected &&
+                              stats.loop_coverage >= 0.15F && stats.loop_thinking_tokens >= 256 &&
+                              !stats.applied,
+                          "Stop did not end a looping reasoning at a check");
+    }
+    {
+        auto session = frontend.make_output_session(
+            thinking_prompt(frontend), {}, {}, infernix::ThinkingControlOptions{.loop = infernix::ReasoningLoopAction::Conclude});
+        const auto decision = run(session, loop_tokens, 1'000'000);
+        failures += check(!decision.finished() &&
+                              decision.continuation == infernix::runtime::ContinuationAction::ApplyTargetControl &&
+                              session.model_token_budget_remaining(1'000'000) == 0,
+                          "Conclude did not request the thinking-close control");
+        const std::span<const infernix::TokenId> pending = session.pending_control_tokens();
+        const std::vector<infernix::TokenId> control(pending.begin(), pending.end());
+        failures += check(!control.empty(), "Conclude exposed no control span");
+        if (!control.empty()) {
+            (void)session.preview_control(control, 1'000'000);
+            (void)session.commit_preview();
+            (void)session.preview_model(std::array<infernix::TokenId, 1>{0}, 1'000'000, infernix::FinishReason::OutputLimit);
+            const auto answer = session.commit_preview();
+            const auto stats  = session.thinking_stats();
+            failures += check(channel_text(answer, infernix::OutputChannel::Content) == "x" && stats.applied &&
+                                  stats.loop_detected && stats.injected_tokens == control.size(),
+                              "Conclude did not close the thinking and answer in content");
+        }
+    }
+    {
+        auto session = frontend.make_output_session(
+            thinking_prompt(frontend), {}, {}, infernix::ThinkingControlOptions{.loop = infernix::ReasoningLoopAction::Conclude});
+        const auto decision = run(session, varied_tokens, 1'000'000);
+        failures += check(!decision.finished() && decision.continuation == infernix::runtime::ContinuationAction::Decode &&
+                              !session.thinking_stats().loop_detected,
+                          "the guard fired on varied reasoning");
+    }
+    {
+        auto session = frontend.make_output_session(thinking_prompt(frontend), {}, {}, infernix::ThinkingControlOptions{});
+        const auto decision = run(session, loop_tokens, 1'000'000);
+        failures += check(!decision.finished() && !session.thinking_stats().loop_detected,
+                          "the guard fired while Off");
+    }
+    {
+        // Exactly the looping tokens as the output limit: when the guard fires, fewer tokens than the
+        // control span plus one remain only if the limit is tight, so size it from a probe run.
+        auto probe = frontend.make_output_session(
+            thinking_prompt(frontend), {}, {}, infernix::ThinkingControlOptions{.loop = infernix::ReasoningLoopAction::Conclude});
+        std::uint32_t fired_after = 0;
+        for (std::size_t at = 0; at < loop_tokens.size(); at += kRound) {
+            const std::size_t n = std::min(kRound, loop_tokens.size() - at);
+            const auto d = probe.preview_model(std::span<const infernix::TokenId>(loop_tokens.data() + at, n), 1'000'000,
+                                               infernix::FinishReason::OutputLimit);
+            (void)probe.commit_preview();
+            fired_after += d.accepted_tokens;
+            if (d.continuation == infernix::runtime::ContinuationAction::ApplyTargetControl) { break; }
+        }
+        auto session = frontend.make_output_session(
+            thinking_prompt(frontend), {}, {}, infernix::ThinkingControlOptions{.loop = infernix::ReasoningLoopAction::Conclude});
+        const auto decision = run(session, loop_tokens, fired_after + 1U);
+        failures += check(decision.finish_reason == infernix::FinishReason::OutputLimit &&
+                              session.thinking_stats().loop_detected && !session.thinking_stats().applied,
+                          "Conclude without room for the control did not stop");
+    }
+    // The content guard: after the thinking closes, a dash run in the answer is stopped. The
+    // periodic window (2,048 characters) is above the observed 1,344-dash run, so the trailing-run
+    // measure is what fires.
+    {
+        auto session = frontend.make_output_session(
+            thinking_prompt(frontend), {}, {},
+            infernix::ThinkingControlOptions{.content_guard = infernix::ReasoningLoopAction::Stop});
+        std::vector<infernix::TokenId> tokens = fixture_tokens("Reasoning.\n");
+        tokens.push_back(kFixtureThinkCloseToken);
+        const std::vector<infernix::TokenId> dashes = fixture_tokenizer().encode(std::string(3000, '-'));
+        tokens.insert(tokens.end(), dashes.begin(), dashes.end());
+        const auto decision = run(session, tokens, 1'000'000);
+        failures += check(decision.finish_reason == infernix::FinishReason::OutputLimit,
+                          "content guard did not stop a dash run");
+        auto tool = frontend.make_output_session(
+            thinking_prompt(frontend), {}, {},
+            infernix::ThinkingControlOptions{.content_guard = infernix::ReasoningLoopAction::Stop});
+        auto call = fixture_tokens("Reasoning.\n");
+        call.push_back(kFixtureThinkCloseToken);
+        call.push_back(kFixtureToolCallToken);
+        const auto argument = fixture_tokens("\n<function=write>\n<parameter=text>\n");
+        call.insert(call.end(), argument.begin(), argument.end());
+        call.insert(call.end(), dashes.begin(), dashes.end());
+        failures += check(!run(tool, call, 1'000'000).finished(),
+                          "answer guard truncated a tool argument");
+    }
+    return failures;
+}
+
+// Constrained thinking with active tools (both lazy Automatic and Required) excludes `<tool_call>`
+// inside `<think>` via grammar rather than `forbidden_token()` and admits it after `</think>\n\n`;
+// a call spelled with ordinary tokens inside unclosed thinking remains reasoning. (Parser-level
+// unconstrained open-thinking recovery is covered by test_tool_call_parser.cpp.)
+int test_open_reasoning_tool_recovery() {
+    const Frontend frontend = make_frontend(resources());
+    infernix::PromptInput input;
+    input.messages.push_back({.role  = infernix::ChatRole::User,
+                              .parts = {{.kind = infernix::MessagePartKind::Text, .text = "x"}}});
+    input.options.continuation    = infernix::PromptContinuationMode::NewAssistantTurn;
+    input.options.enable_thinking = true;
+    input.options.tool_jsons.push_back(
+        R"({"type":"function","function":{"name":"bash","parameters":{"type":"object","properties":{"command":{"type":"string"}}}}})");
+    const auto prompt = frontend.prepare(std::move(input));
+    infernix::ToolChoice auto_calls;
+    auto_calls.constraints    = infernix::ToolConstraintMode::Automatic;
+    const infernix::TokenId eos = frontend.default_stop_policy().token_ids.front();
+
+    const std::string planning = "The listing answers this, so I will run it.\n";
+    const std::string call =
+        "<tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n"
+        "</tool_call>";
+
+    int failures = 0;
+    // Ordinary spelled call in unclosed thinking under Automatic (lazy grammar) stays reasoning
+    // (ended by output limit; EOS is withheld until `</think>`).
+    {
+        auto session = frontend.make_output_session(
+            prompt, {}, infernix::OutputOptions{.tool_name_max_length = 64, .tolerant_tool_calls = true},
+            {}, {}, auto_calls);
+        const std::vector<infernix::TokenId> tokens = fixture_tokens(planning + call);
+        const auto budget = static_cast<std::uint32_t>(tokens.size());
+        (void)session.preview_model(tokens, budget, infernix::FinishReason::OutputLimit);
+        const PublishedOutput output                    = session.commit_preview();
+        const std::vector<infernix::GeneratedToolCall> calls = session.take_tool_calls();
+        const infernix::ToolCallParseDiagnostics diagnostics = session.tool_call_parse_diagnostics();
+        failures += check(calls.empty() && !diagnostics.recovered_from_reasoning &&
+                              channel_text(output, infernix::OutputChannel::Content).empty() &&
+                              channel_text(output, infernix::OutputChannel::Reasoning) == planning + call,
+                          "a spelled call in unclosed thinking did not remain reasoning");
+    }
+    // Emitting kFixtureToolCallToken inside `<think>` violates the lazy grammar as RequestOutputError.
+    {
+        auto session = frontend.make_output_session(
+            prompt, {}, infernix::OutputOptions{.tool_name_max_length = 64, .tolerant_tool_calls = true},
+            {}, {}, auto_calls);
+        const std::vector<infernix::TokenId> tokens = fixture_tokenizer().encode(planning + call);
+        failures += check(throws_request_output_error([&] {
+                              (void)session.preview_model(tokens, static_cast<std::uint32_t>(tokens.size() + 8U),
+                                                          infernix::FinishReason::OutputLimit);
+                          }),
+                          "emitting <tool_call> inside <think> under Automatic did not throw RequestOutputError");
+    }
+
+    // Both Automatic (lazy grammar) and Required use grammar exclusion inside `<think>` and admit
+    // `<tool_call>` after `</think>\n\n`.
+    const auto check_reasoning_grammar_gate = [&](const infernix::ToolChoice& choice, const char* label) {
+        auto session = frontend.make_output_session(
+            prompt, {}, infernix::OutputOptions{.tool_name_max_length = 64, .tolerant_tool_calls = true},
+            {}, {}, choice);
+        failures += check(session.constrained() && session.forbidden_token().token < 0,
+                          (std::string(label) +
+                           " tool session should use grammar exclusion, not single-token forbid")
+                              .c_str());
+        const std::size_t vocab = fixture_tokenizer().vocab_size();
+        const std::size_t words = (vocab + 31U) / 32U;
+        std::vector<std::uint32_t> mask(words, 0);
+        (void)session.grammar_masks({}, mask);
+        const auto bit_set = [&](infernix::TokenId id) {
+            return (mask[static_cast<std::size_t>(id) / 32U] & (1U << (static_cast<std::size_t>(id) % 32U))) != 0;
+        };
+        failures += check(!bit_set(248058) && bit_set(248069),
+                          (std::string(label) + " grammar admitted <tool_call> inside <think>").c_str());
+        const std::vector<infernix::TokenId> close = fixture_tokenizer().encode("plan\n</think>\n\n");
+        (void)session.preview_model(close, 64, infernix::FinishReason::OutputLimit);
+        (void)session.commit_preview();
+        std::fill(mask.begin(), mask.end(), 0);
+        (void)session.grammar_masks({}, mask);
+        failures += check(bit_set(248058),
+                          (std::string(label) + " grammar did not admit <tool_call> after </think>\\n\\n").c_str());
+    };
+    check_reasoning_grammar_gate(auto_calls, "Automatic");
+    infernix::ToolChoice required_calls;
+    required_calls.mode = infernix::ToolChoiceMode::Required;
+    check_reasoning_grammar_gate(required_calls, "Required");
+    return failures;
+}
+
+// Active tool constraints (both Automatic lazy grammar and Basic) reject custom stop strings.
+int test_stop_strings_skip_tool_calls() {
+    const Frontend frontend = make_frontend(resources());
+    // Exercise the real serving translation into the real CPU frontend, not a copied expression.
+    // The old adapter's special-token preservation made this ordinary auto request fail.
+    infernix::serve::GenerationRequest request;
+    request.tools.push_back({.name="fixture", .input_schema_json=R"({"type":"object","properties":{},"additionalProperties":false})"});
+    infernix::PromptInput api_input;
+    api_input.options.enable_thinking = false;
+    api_input.messages.push_back({.role = infernix::ChatRole::User,
+        .parts = {{.kind = infernix::MessagePartKind::Text, .text = "hello"}}});
+    api_input.options.tool_jsons.push_back(R"({"type":"function","function":{"name":"fixture","parameters":{"type":"object","properties":{},"additionalProperties":false}}})");
+    auto api_prompt = frontend.prepare(std::move(api_input));
+    for (const auto mode : {infernix::ToolConstraintMode::Automatic, infernix::ToolConstraintMode::Basic}) {
+        request.tool_choice.constraints = mode;
+        for (const auto architecture : {"Qwen3_5ForCausalLM", "Qwen3_5MoeForCausalLM", "Qwen4ExpForCausalLM"}) {
+            auto translated = infernix::serve::to_request_options(request, {}, {}, false, architecture);
+            auto session = frontend.make_output_session(api_prompt, translated.stop, translated.output,
+                translated.execution.thinking, translated.constraint, translated.tool_choice);
+            if (!session.constrained()) throw std::runtime_error("translated Qwen auto/basic request lost its grammar");
+            if (translated.output.preserve_special_tokens) throw std::runtime_error("translated Qwen output conflicts with grammar");
+        }
+    }
+    request.tool_choice.constraints = infernix::ToolConstraintMode::Automatic;
+    if (!infernix::serve::to_request_options(request, {}, {}, false, "Inkling2LoopForCausalLM").output.preserve_special_tokens)
+        throw std::runtime_error("unconstrained Inkling presentation changed");
+    infernix::PromptInput input;
+    input.messages.push_back({.role  = infernix::ChatRole::User,
+                              .parts = {{.kind = infernix::MessagePartKind::Text, .text = "x"}}});
+    input.options.enable_thinking = false;
+    input.options.tool_jsons.push_back(
+        R"({"type":"function","function":{"name":"bash","parameters":{"type":"object","properties":{"command":{"type":"string"}}}}})");
+    const auto prompt = frontend.prepare(std::move(input));
+    infernix::StopPolicy stop;
+    stop.strings.push_back(infernix::StopString{.text = "STOP"});
+
+    int failures = 0;
+    for (const auto mode : {infernix::ToolConstraintMode::Automatic, infernix::ToolConstraintMode::Basic}) {
+        infernix::ToolChoice choice;
+        choice.constraints = mode;
+        bool rejected      = false;
+        try {
+            (void)frontend.make_output_session(
+                prompt, stop, infernix::OutputOptions{.tool_name_max_length = 64}, {}, {}, choice);
+        } catch (const infernix::RequestError& error) {
+            rejected = error.kind() == infernix::RequestErrorKind::InvalidToolConstraint;
+        }
+        failures += check(rejected, "constrained tool session did not reject custom stop string");
+    }
+    return failures;
+}
+
+int test_tool_call_marker_by_token_identity() {
+    const Frontend frontend = make_frontend(resources());
+    infernix::PromptInput input;
+    input.messages.push_back({.role  = infernix::ChatRole::User,
+                              .parts = {{.kind = infernix::MessagePartKind::Text, .text = "x"}}});
+    input.options.enable_thinking = false;
+    input.options.tool_jsons.push_back(
+        R"({"type":"function","function":{"name":"bash","parameters":{"type":"object","properties":{"command":{"type":"string"}}}}})");
+    const auto prompt = frontend.prepare(std::move(input));
+    const infernix::TokenId eos = frontend.default_stop_policy().token_ids.front();
+    const std::string call =
+        "<tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n"
+        "</tool_call>";
+
+    int failures = 0;
+    for (const auto mode : {infernix::ToolConstraintMode::Automatic, infernix::ToolConstraintMode::Basic}) {
+        infernix::ToolChoice choice;
+        choice.constraints      = mode;
+        const auto make_session = [&] {
+            auto session = frontend.make_output_session(
+                prompt, {}, infernix::OutputOptions{.tool_name_max_length = 64}, {}, {}, choice);
+            failures += check(session.constrained(), "tool session was unexpectedly unconstrained");
+            return session;
+        };
+        const std::string label =
+            mode == infernix::ToolConstraintMode::Basic ? " (basic)" : " (auto lazy)";
+
+        // Spelled with ordinary tokens: content, no call.
+        std::vector<infernix::TokenId> spelled = fixture_tokens("Format: " + call);
+        spelled.push_back(eos);
+        const Published text = publish_rounds(make_session, spelled, 0);
+        failures += check(text.content == "Format: " + call && text.calls.empty(),
+                          ("a <tool_call> spelled with ordinary tokens became a call" + label).c_str());
+
+        // The token right after text on the same line opens the call.
+        std::vector<infernix::TokenId> real = fixture_tokens("Running it.");
+        const auto encoded = fixture_tokenizer().encode(call);
+        failures += check(encoded.front() == kFixtureToolCallToken,
+                          "the fixture did not encode the opener as its token");
+        real.insert(real.end(), encoded.begin(), encoded.end());
+        real.push_back(eos);
+        const Published whole = publish_rounds(make_session, real, 0);
+        failures += check(whole.content == "Running it." &&
+                              whole.calls == std::vector<std::string>{R"(bash {"command":"ls"})"},
+                          ("the <tool_call> token did not open the call" + label).c_str());
+        for (const std::size_t round : {1U, 3U}) {
+            failures += check(publish_rounds(make_session, real, round) == whole,
+                              ("decode rounds changed the published call" + label).c_str());
+        }
+    }
+    return failures;
+}
+
+int test_thinking_budget_control(const Frontend& frontend) {
+    auto prompt = thinking_prompt(frontend);
+    infernix::StopPolicy stop;
+    stop.strings.push_back(
+        infernix::StopString{.text = "limited", .channel = infernix::OutputChannel::Reasoning});
+    auto session =
+        frontend.make_output_session(prompt, stop, {}, infernix::ThinkingControlOptions{.budget = 2});
+    int failures = check(session.model_token_budget_remaining(20) == 2,
+                         "thinking budget did not clamp the model round license");
+    // An output limit at or below the budget ends thinking first, so the budget takes no effect
+    // and needs no room for control.
+    failures += check(!throws_invalid_argument([&] {
+                          session.validate_generation_capacity(1);
+                          session.validate_generation_capacity(2);
+                      }),
+                      "planning rejected an output limit that the thinking budget never reaches");
+
+    const std::array<infernix::TokenId, 2> model_tokens{0, 0};
+    const auto boundary =
+        session.preview_model(model_tokens, 20, infernix::FinishReason::OutputLimit);
+    failures +=
+        check(boundary.accepted_tokens == model_tokens.size() && !boundary.finished() &&
+                  boundary.continuation == infernix::runtime::ContinuationAction::ApplyTargetControl,
+              "thinking boundary did not request target control");
+    const auto model_output = session.commit_preview();
+    failures += check(channel_text(model_output, infernix::OutputChannel::Reasoning) == "xx",
+                      "model-origin thinking output was not published before control");
+
+    const std::span<const infernix::TokenId> pending = session.pending_control_tokens();
+    failures += check(pending.size() > 1,
+                      "thinking boundary did not expose a multi-token canonical control span");
+    const std::vector<infernix::TokenId> control(pending.begin(), pending.end());
+    failures += check(
+        throws_invalid_argument([&] {
+            session.validate_generation_capacity(static_cast<std::uint32_t>(2 + control.size()));
+        }),
+        "planning accepted a capacity that cannot fit control plus a post-close model token");
+    session.validate_generation_capacity(static_cast<std::uint32_t>(3 + control.size()));
+
+    const auto control_decision = session.preview_control(control, 18);
+    failures +=
+        check(control_decision.accepted_tokens == control.size() && !control_decision.finished() &&
+                  control_decision.prefix_execution_split_after == control.size(),
+              "canonical thinking control was not accepted atomically");
+    const auto control_output = session.commit_preview();
+    failures += check(channel_text(control_output, infernix::OutputChannel::Reasoning) ==
+                              kThinkingControlGuidance &&
+                          channel_text(control_output, infernix::OutputChannel::Content).empty(),
+                      "thinking control was truncated by caller stops or published to content");
+    const infernix::ThinkingBudgetStats stats = session.thinking_stats();
+    failures += check(stats.configured_budget == 2 && stats.model_thinking_tokens == 2 &&
+                          stats.injected_tokens == control.size() && stats.applied &&
+                          session.pending_control_tokens().empty() &&
+                          session.model_token_budget_remaining(17) == 17,
+                      "thinking control accounting or post-close license is incorrect");
+
+    const auto content_decision = session.preview_model(std::array<infernix::TokenId, 1>{0}, 17,
+                                                        infernix::FinishReason::OutputLimit);
+    failures +=
+        check(!content_decision.finished(), "post-control model token unexpectedly terminated");
+    const auto content_output = session.commit_preview();
+    failures += check(channel_text(content_output, infernix::OutputChannel::Content) == "x",
+                      "post-control model output did not enter the content channel");
+
+    auto natural_prompt  = thinking_prompt(frontend);
+    auto natural_session = frontend.make_output_session(
+        natural_prompt, {}, {}, infernix::ThinkingControlOptions{.budget = 2});
+    const auto natural = natural_session.preview_model(
+        std::array<infernix::TokenId, 2>{0, kFixtureThinkCloseToken}, 20,
+        infernix::FinishReason::OutputLimit);
+    failures += check(!natural.finished() &&
+                          natural.continuation == infernix::runtime::ContinuationAction::Decode,
+                      "natural thinking close at the budget boundary requested control");
+    (void)natural_session.commit_preview();
+    failures += check(natural_session.pending_control_tokens().empty() &&
+                          !natural_session.thinking_stats().applied,
+                      "natural thinking close left control armed");
+
+    auto terminal_prompt  = thinking_prompt(frontend);
+    auto terminal_session = frontend.make_output_session(
+        terminal_prompt, {}, {}, infernix::ThinkingControlOptions{.budget = 1});
+    const auto terminal = terminal_session.preview_model(std::array<infernix::TokenId, 1>{6}, 10,
+                                                         infernix::FinishReason::OutputLimit);
+    failures += check(terminal.finish_reason == infernix::FinishReason::StopToken &&
+                          terminal.continuation == infernix::runtime::ContinuationAction::Decode,
+                      "terminal token at the thinking boundary did not take priority");
+    (void)terminal_session.commit_preview();
+    failures += check(terminal_session.pending_control_tokens().empty(),
+                      "terminal thinking boundary left control pending");
+
+    auto limit_prompt  = thinking_prompt(frontend);
+    auto limit_session = frontend.make_output_session(limit_prompt, {}, {},
+                                                      infernix::ThinkingControlOptions{.budget = 1});
+    const auto limited = limit_session.preview_model(std::array<infernix::TokenId, 1>{0}, 1,
+                                                     infernix::FinishReason::ContextCapacity);
+    failures += check(limited.finish_reason == infernix::FinishReason::ContextCapacity &&
+                          limited.continuation == infernix::runtime::ContinuationAction::Decode,
+                      "total capacity did not take priority at the thinking boundary");
+    (void)limit_session.commit_preview();
+
+    auto raw_prompt = thinking_prompt(frontend);
+    auto raw_session =
+        frontend.make_output_session(raw_prompt, {}, infernix::OutputOptions{.raw = true},
+                                     infernix::ThinkingControlOptions{.budget = 1});
+    const auto raw_boundary = raw_session.preview_model(std::array<infernix::TokenId, 1>{0}, 10,
+                                                        infernix::FinishReason::OutputLimit);
+    failures +=
+        check(raw_boundary.continuation == infernix::runtime::ContinuationAction::ApplyTargetControl,
+              "raw presentation disabled semantic thinking control");
+    (void)raw_session.commit_preview();
+    const std::vector<infernix::TokenId> raw_tokens(raw_session.pending_control_tokens().begin(),
+                                                  raw_session.pending_control_tokens().end());
+    (void)raw_session.preview_control(raw_tokens, 9);
+    const auto raw_output = raw_session.commit_preview();
+    failures += check(channel_text(raw_output, infernix::OutputChannel::Content) == kThinkingControl,
+                      "raw output did not preserve the inserted control representation");
+    return failures;
+}
+
+int test_thinking_budget_message() {
+    infernix::models::qwen3_5::FrontendOptions message_options;
+    message_options.vision_enabled = false;
+    message_options.thinking_budget_message = "Time to act now:";
+    const std::string expected_control =
+        "Time to act now:" + std::string(fi::kCanonicalReasoningCloseSerialization);
+    const Frontend message_frontend = make_frontend(resources(), message_options);
+    int failures                     = 0;
+    auto session = message_frontend.make_output_session(
+        thinking_prompt(message_frontend), {}, {}, infernix::ThinkingControlOptions{.budget = 2});
+    const std::array<infernix::TokenId, 2> model_tokens{0, 0};
+    const auto boundary = session.preview_model(model_tokens, 20, infernix::FinishReason::OutputLimit);
+    failures +=
+        check(!boundary.finished() &&
+                  boundary.continuation == infernix::runtime::ContinuationAction::ApplyTargetControl,
+              "custom message thinking boundary did not request target control");
+    (void)session.commit_preview();
+    const std::vector<infernix::TokenId> control(session.pending_control_tokens().begin(),
+                                               session.pending_control_tokens().end());
+    const std::string control_text = fixture_tokenizer().decode(
+        control, fi::DecodeOptions{.skip_special_tokens = false});
+    failures += check(control_text == expected_control,
+                      "custom thinking budget message lost its canonical close");
+    const auto control_decision =
+        session.preview_control(control, static_cast<std::uint32_t>(control.size()) + 4U);
+    failures += check(control_decision.accepted_tokens == control.size() &&
+                          !control_decision.finished(),
+                      "custom thinking control was not accepted atomically");
+    const auto control_output = session.commit_preview();
+    // The reasoning channel keeps the message plus the leading newline of the canonical close
+    // (the serialization "\n</think>\n\n" starts with a newline); the trailing newlines after
+    // </think> are stripped from the content channel.
+    failures += check(channel_text(control_output, infernix::OutputChannel::Reasoning) ==
+                          "Time to act now:\n" &&
+                          channel_text(control_output, infernix::OutputChannel::Content).empty(),
+                      "custom thinking control was truncated or published to content");
+    failures += check(session.thinking_stats().injected_tokens == control.size() &&
+                          session.thinking_stats().applied,
+                      "custom thinking control accounting is incorrect");
+
+    infernix::models::qwen3_5::FrontendOptions exact_options = message_options;
+    exact_options.thinking_budget_message = expected_control;
+    const Frontend exact_frontend = make_frontend(resources(), exact_options);
+    auto exact_session = exact_frontend.make_output_session(
+        thinking_prompt(exact_frontend), {}, {}, infernix::ThinkingControlOptions{.budget = 2});
+    (void)exact_session.preview_model(model_tokens, 20, infernix::FinishReason::OutputLimit);
+    (void)exact_session.commit_preview();
+    const std::vector<infernix::TokenId> exact_tokens(
+        exact_session.pending_control_tokens().begin(),
+        exact_session.pending_control_tokens().end());
+    const std::string exact_text = fixture_tokenizer().decode(
+        exact_tokens, fi::DecodeOptions{.skip_special_tokens = false});
+    failures += check(exact_text == expected_control,
+                      "canonical close was appended to a message that already had it");
+
+    infernix::models::qwen3_5::FrontendOptions terminal_options = message_options;
+    terminal_options.thinking_budget_message = "<eos>";
+    failures += check(
+        throws_invalid_argument([&] { (void)make_frontend(resources(), terminal_options); }),
+        "thinking budget message containing a terminal token was accepted");
+    return failures;
+}
+
+int test_utf8_and_hidden_eos(const Frontend& frontend) {
+    auto prompt             = frontend.prepare_tokens({0});
+    auto session            = frontend.make_output_session(prompt, {});
+    int failures            = 0;
+    std::uint32_t remaining = 4;
+    for (const infernix::TokenId token : {10, 11}) {
+        const auto decision = session.preview_model(std::array<infernix::TokenId, 1>{token},
+                                                    remaining, infernix::FinishReason::OutputLimit);
+        failures += check(decision.accepted_tokens == 1 && !decision.finished(),
+                          "partial UTF-8 token unexpectedly ended generation");
+        const auto output = session.commit_preview();
+        remaining -= decision.accepted_tokens;
+        failures += check(output.empty(), "partial UTF-8 codepoint was published");
+    }
+    const auto complete_decision = session.preview_model(
+        std::array<infernix::TokenId, 1>{12}, remaining, infernix::FinishReason::OutputLimit);
+    failures += check(complete_decision.accepted_tokens == 1 && !complete_decision.finished(),
+                      "complete UTF-8 token unexpectedly ended generation");
+    const auto complete = session.commit_preview();
+    failures += check(channel_text(complete, infernix::OutputChannel::Content) == "中",
+                      "UTF-8 codepoint was not published when complete");
+
+    const auto decode_generated = [&](const std::vector<infernix::TokenId>& tokens,
+                                      bool one_token_per_round) {
+        auto generated_prompt  = frontend.prepare_tokens({0});
+        auto generated_session = frontend.make_output_session(generated_prompt, {});
+        std::string text;
+        std::uint32_t budget = static_cast<std::uint32_t>(tokens.size());
+        if (one_token_per_round) {
+            for (const infernix::TokenId token : tokens) {
+                const auto decision =
+                    generated_session.preview_model(std::array<infernix::TokenId, 1>{token}, budget,
+                                                    infernix::FinishReason::OutputLimit);
+                budget -= decision.accepted_tokens;
+                text += channel_text(generated_session.commit_preview(),
+                                     infernix::OutputChannel::Content);
+            }
+        } else {
+            (void)generated_session.preview_model(tokens, budget,
+                                                  infernix::FinishReason::OutputLimit);
+            text = channel_text(generated_session.commit_preview(), infernix::OutputChannel::Content);
+        }
+        return text;
+    };
+
+    struct Utf8Case {
+        std::vector<infernix::TokenId> tokens;
+        std::string expected;
+        const char* label;
+    };
+
+    const std::string replacement(kUtf8Replacement);
+    const std::vector<Utf8Case> utf8_cases = {
+        {{10, 1}, replacement + "helloST", "invalid continuation after leading byte"},
+        {{10, 11, 1}, replacement + "helloST", "maximal incomplete subpart"},
+        {{11, 1}, replacement + "helloST", "isolated continuation byte"},
+        {{10, 11}, replacement, "terminal incomplete suffix"},
+        {{kByteE0Token, kByte80Token, kByte80Token},
+         replacement + replacement + replacement,
+         "overlong codepoint"},
+        {{kByteEDToken, kByteA0Token, kByte80Token},
+         replacement + replacement + replacement,
+         "surrogate codepoint"},
+        {{kByteF4Token, kByte90Token, kByte80Token, kByte80Token},
+         replacement + replacement + replacement + replacement,
+         "out-of-range codepoint"},
+        {{kByteF5Token, 1}, replacement + "helloST", "invalid leading byte"},
+        {{kByteC2Token, kByteA2Token}, "¢", "valid two-byte codepoint"},
+        {{kByteF0Token, kByte9FToken, kByte98Token, kByte80Token},
+         "😀",
+         "valid four-byte codepoint"},
+    };
+    for (const Utf8Case& test : utf8_cases) {
+        const std::string batched = decode_generated(test.tokens, false);
+        const std::string split   = decode_generated(test.tokens, true);
+        failures += check(batched == test.expected, test.label);
+        failures += check(split == test.expected, test.label);
+        failures += check(split == batched,
+                          "generated UTF-8 recovery changed across decode-round boundaries");
+    }
+
+    auto repaired_stop_prompt = frontend.prepare_tokens({0});
+    infernix::StopPolicy repaired_stop;
+    repaired_stop.strings.push_back(infernix::StopString{.text = "STOP"});
+    auto repaired_stop_session = frontend.make_output_session(repaired_stop_prompt, repaired_stop);
+    const auto repaired_stop_decision = repaired_stop_session.preview_model(
+        std::array<infernix::TokenId, 3>{10, 1, 2}, 3, infernix::FinishReason::OutputLimit);
+    failures += check(repaired_stop_decision.finish_reason == infernix::FinishReason::StopString,
+                      "UTF-8 recovery hid a following stop string");
+    const auto repaired_stop_output = repaired_stop_session.commit_preview();
+    failures += check(channel_text(repaired_stop_output, infernix::OutputChannel::Content) ==
+                          replacement + "hello",
+                      "UTF-8 recovery changed stop-string publication");
+
+    // An incomplete code point before the close token, or cut by it, is replaced in the reasoning.
+    for (const bool cut_by_close : {false, true}) {
+        std::vector<infernix::TokenId> repaired{10};
+        if (!cut_by_close) {
+            const auto thought = fixture_tokens("thought");
+            repaired.insert(repaired.end(), thought.begin(), thought.end());
+        }
+        repaired.push_back(kFixtureThinkCloseToken);
+        const auto answer = fixture_tokens("\n\nanswer");
+        repaired.insert(repaired.end(), answer.begin(), answer.end());
+        auto repaired_reasoning_session =
+            frontend.make_output_session(thinking_prompt(frontend), {});
+        const auto repaired_reasoning_decision = repaired_reasoning_session.preview_model(
+            repaired, static_cast<std::uint32_t>(repaired.size()),
+            infernix::FinishReason::OutputLimit);
+        failures +=
+            check(repaired_reasoning_decision.finish_reason == infernix::FinishReason::OutputLimit,
+                  "UTF-8 recovery changed reasoning termination");
+        const auto repaired_reasoning_output = repaired_reasoning_session.commit_preview();
+        failures += check(
+            channel_text(repaired_reasoning_output, infernix::OutputChannel::Reasoning) ==
+                    replacement + (cut_by_close ? "" : "thought") &&
+                channel_text(repaired_reasoning_output, infernix::OutputChannel::Content) == "answer",
+            "UTF-8 recovery changed reasoning/content channel routing");
+    }
+
+    auto eos_prompt         = frontend.prepare_tokens({0});
+    auto eos_session        = frontend.make_output_session(eos_prompt, {});
+    const auto eos_decision = eos_session.preview_model(std::array<infernix::TokenId, 1>{6}, 2,
+                                                        infernix::FinishReason::OutputLimit);
+    failures += check(eos_decision.accepted_tokens == 1 &&
+                          eos_decision.finish_reason == infernix::FinishReason::StopToken,
+                      "default EOS token did not end generation");
+    const auto eos = eos_session.commit_preview();
+    failures += check(eos.empty(), "default EOS token was published");
+
+    auto raw_prompt  = frontend.prepare_tokens({0});
+    auto raw_session = frontend.make_output_session(
+        raw_prompt, {}, infernix::OutputOptions{.raw = true, .preserve_special_tokens = false});
+    const auto raw_eos_decision = raw_session.preview_model(std::array<infernix::TokenId, 1>{6}, 2,
+                                                            infernix::FinishReason::OutputLimit);
+    failures += check(raw_eos_decision.accepted_tokens == 1 &&
+                          raw_eos_decision.finish_reason == infernix::FinishReason::StopToken,
+                      "raw EOS token did not end generation");
+    const auto raw_eos = raw_session.commit_preview();
+    failures += check(channel_text(raw_eos, infernix::OutputChannel::Content) == "<eos>",
+                      "raw output did not preserve the terminal special token");
+    return failures;
+}
+
+int test_disabled_vision() {
+    auto source = resources();
+    source.preprocessor_config_json.clear();
+    source.video_preprocessor_config_json.clear();
+    const Frontend frontend = make_frontend(source, false);
+    int failures = check(throws_invalid_argument([&] { (void)frontend.prepare(image_input()); }),
+                         "Vision-disabled frontend accepted media during prepare");
+    failures += check(throws_invalid_argument([&] { (void)frontend.count_tokens(image_input()); }),
+                      "Vision-disabled frontend accepted media during token counting");
+
+    infernix::ChatMessage message;
+    message.role = infernix::ChatRole::User;
+    message.parts.push_back(
+        infernix::MessagePart{.kind = infernix::MessagePartKind::Text, .text = "x", .media = {}});
+    infernix::PromptInput input;
+    input.messages.push_back(std::move(message));
+    failures += check(frontend.prepare(std::move(input)).summary().prompt_tokens != 0,
+                      "Vision-disabled frontend rejected a text prompt");
+    return failures;
+}
+
+int test_invalid_media_classification() {
+    const Frontend frontend = make_frontend(resources());
+    auto invalid_image      = [] {
+        infernix::PromptInput input                    = image_input();
+        input.messages[0].parts[0].media.bytes       = {0x00, 0x01, 0x02};
+        input.messages[0].parts[0].media.source_name = "invalid-image.bin";
+        return input;
+    };
+    auto is_invalid_media = [](const auto& operation) {
+        try {
+            operation();
+        } catch (const infernix::RequestError& error) {
+            return error.kind() == infernix::RequestErrorKind::InvalidMedia;
+        }
+        return false;
+    };
+    int failures = check(is_invalid_media([&] { (void)frontend.prepare(invalid_image()); }),
+                         "invalid image preparation lost its typed request error");
+    failures += check(is_invalid_media([&] { (void)frontend.count_tokens(invalid_image()); }),
+                      "invalid image token counting lost its typed request error");
+    return failures;
+}
+
+int test_media_cache_reuses_immutable_payload() {
+    const Frontend frontend = make_frontend(resources());
+    auto first              = frontend.prepare(image_input());
+    auto second             = frontend.prepare(image_input());
+    const auto& first_data  = FrontendFactory::inspect(first);
+    const auto& second_data = FrontendFactory::inspect(second);
+    int failures            = check(
+        first_data.prepare.media_cache_misses == 1 && first_data.prepare.media_cache_hits == 0 &&
+            first_data.prepare.built_patch_bytes == 16 * 1536 * sizeof(std::uint16_t),
+        "first media preparation did not publish one cache miss");
+    failures += check(
+        second_data.prepare.media_cache_hits == 1 && second_data.prepare.media_cache_misses == 0 &&
+            second_data.prepare.built_patch_bytes == 0 &&
+            second_data.prepare.reused_patch_bytes == 16 * 1536 * sizeof(std::uint16_t),
+        "second media preparation did not use the prepared-media cache");
+    failures +=
+        check(first_data.media_payloads.size() == 1 && second_data.media_payloads.size() == 1 &&
+                  first_data.media_payloads.front() == second_data.media_payloads.front(),
+              "cache hit did not share the immutable per-item patch payload");
+    const infernix::MediaCacheSummary cache = frontend.media_cache_summary();
+    failures += check(cache.entries == 1 && cache.misses == 1 && cache.hits == 1 &&
+                          cache.retained_bytes == 16 * 1536 * sizeof(std::uint16_t) &&
+                          cache.live_bytes == cache.retained_bytes &&
+                          cache.preprocess_threads >= 1 && cache.preprocess_threads <= 16,
+                      "Frontend media-cache accounting does not describe the retained payload");
+    return failures;
+}
+
+int test_media_payload_outlives_frontend_cache() {
+    infernix::models::qwen3_5::PreparedPrompt survivor;
+    {
+        const Frontend frontend = make_frontend(resources());
+        survivor                = frontend.prepare(image_input());
+    }
+    const auto& data = FrontendFactory::inspect(survivor);
+    return check(data.media_payloads.size() == 1 && data.media_payloads.front() &&
+                     data.media_payloads.front()->patch_elements == 16 * 1536 &&
+                     near(bf16_value(data.media_payloads.front()->span().front()), -1.0F),
+                 "request-pinned media payload did not survive its Frontend cache owner");
+}
+
+int test_media_live_bytes_follow_last_payload_reference() {
+    fi::MediaPreprocessCache cache(0, 1ULL << 20, 1);
+    auto payload = cache.allocate_payload(1536, {});
+    int failures = check(cache.stats().live_bytes == 1536 * sizeof(std::uint16_t),
+                         "media live-byte account did not charge the allocated payload");
+    payload.reset();
+    failures += check(cache.stats().live_bytes == 0,
+                      "media live-byte account did not release the final payload reference");
+    return failures;
+}
+
+int test_media_cache_singleflight() {
+    auto cache = std::make_shared<fi::MediaPreprocessCache>(1ULL << 20, 2ULL << 20);
+    fi::MediaCacheKey key;
+    key.digest.front() = 0x5a;
+
+    std::promise<void> producer_started;
+    std::future<void> producer_started_future = producer_started.get_future();
+    std::promise<void> release_producer;
+    std::shared_future<void> release_future = release_producer.get_future().share();
+    std::atomic<int> builders{0};
+    std::array<fi::PreparedMedia, 2> results;
+    std::array<std::exception_ptr, 2> errors;
+    std::array<fi::MediaCacheRequestStats, 2> request_stats;
+
+    const auto builder = [&]() {
+        const int count = ++builders;
+        if (count == 1) { producer_started.set_value(); }
+        release_future.wait();
+        auto payload                    = cache->allocate_payload(1536, {});
+        payload->mutable_span().front() = 42;
+        fi::VisionItem item;
+        item.grid = {1, 1, 1};
+        return fi::PreparedMedia{std::move(item), std::move(payload)};
+    };
+    const auto run = [&](std::size_t index) {
+        try {
+            results[index] = cache->get_or_prepare(key, {}, builder, request_stats[index]);
+        } catch (...) { errors[index] = std::current_exception(); }
+    };
+
+    std::thread first(run, 0);
+    producer_started_future.wait();
+    std::thread second(run, 1);
+    const auto wait_limit = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (cache->stats().singleflight_waits == 0 &&
+           std::chrono::steady_clock::now() < wait_limit) {
+        std::this_thread::yield();
+    }
+    release_producer.set_value();
+    first.join();
+    second.join();
+
+    return check(!errors[0] && !errors[1] && builders == 1 && results[0].payload &&
+                     results[0].payload == results[1].payload &&
+                     cache->stats().singleflight_waits == 1,
+                 "concurrent identical media did not collapse into one preprocessing flight");
+}
+
+int test_media_cache_runs_independent_misses_in_parallel() {
+    auto cache = std::make_shared<fi::MediaPreprocessCache>(1ULL << 20, 2ULL << 20, 4);
+    std::array<fi::PendingMedia, 4> pending;
+    std::atomic<int> started{0};
+    std::atomic<int> active{0};
+    std::atomic<int> maximum_active{0};
+
+    for (std::size_t index = 0; index < pending.size(); ++index) {
+        fi::MediaCacheKey key;
+        key.digest.front() = static_cast<std::uint8_t>(index + 1);
+        pending[index]     = cache->begin_prepare(key, {}, [&, index] {
+            ++started;
+            const int now = ++active;
+            int maximum   = maximum_active.load();
+            while (now > maximum && !maximum_active.compare_exchange_weak(maximum, now)) {}
+            const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+            while (started.load() != static_cast<int>(pending.size()) &&
+                   std::chrono::steady_clock::now() < limit) {
+                std::this_thread::yield();
+            }
+            auto payload                    = cache->allocate_payload(1536, {});
+            payload->mutable_span().front() = static_cast<std::uint16_t>(index);
+            --active;
+            fi::VisionItem item;
+            item.grid = {1, 1, 1};
+            return fi::PreparedMedia{std::move(item), std::move(payload)};
+        });
+    }
+
+    fi::MediaCacheRequestStats request_stats;
+    std::array<fi::PreparedMedia, 4> results;
+    for (std::size_t index = 0; index < pending.size(); ++index) {
+        results[index] = cache->await(pending[index], {}, request_stats);
+    }
+    return check(started == 4 && maximum_active == 4 && request_stats.misses == 4 &&
+                     cache->stats().preprocess_threads == 4 && results.back().payload &&
+                     results.back().payload->span().front() == 3,
+                 "independent media misses did not use the bounded preprocessing pool");
+}
+
+int test_many_images_prepare_in_one_parallel_batch() {
+    const Frontend frontend = make_frontend(resources());
+    infernix::ChatMessage message;
+    message.role = infernix::ChatRole::User;
+    for (int index = 0; index < 19; ++index) {
+        infernix::MessagePart image;
+        image.kind               = infernix::MessagePartKind::Media;
+        image.media.kind         = infernix::MediaKind::Image;
+        image.media.bytes        = gradient_ppm();
+        image.media.bytes.back() = static_cast<std::uint8_t>(index);
+        image.media.media_type   = "image/x-portable-pixmap";
+        image.media.source_name  = "parallel-" + std::to_string(index) + ".ppm";
+        message.parts.push_back(std::move(image));
+    }
+    infernix::PromptInput input;
+    input.messages.push_back(std::move(message));
+    const auto prepared = frontend.prepare(std::move(input));
+    const auto& data    = FrontendFactory::inspect(prepared);
+    return check(data.vision_items.size() == 19 && data.media_payloads.size() == 19 &&
+                     data.prepare.media_cache_misses == 19 && data.prepare.raw_patches == 19 * 16 &&
+                     frontend.media_cache_summary().preprocess_threads > 1,
+                 "one request with 19 distinct images did not complete as a parallel media batch");
+}
+
+int test_media_preparation_cancellation() {
+    const Frontend frontend = make_frontend(resources());
+    infernix::PreparationControl control{
+        .deadline     = {},
+        .cancellation = infernix::CancellationView([] { return true; }),
+    };
+    try {
+        (void)frontend.prepare(image_input(), control);
+    } catch (const infernix::RequestError& error) {
+        return check(error.kind() == infernix::RequestErrorKind::Cancelled &&
+                         frontend.media_cache_summary().entries == 0,
+                     "cancelled media preparation published a cache entry");
+    }
+    return check(false, "cancelled media preparation completed successfully");
+}
+
+int test_ngram_proposal_only_sources() {
+    infernix::models::qwen3_5::FrontendOptions options;
+    options.vision_enabled        = false;
+    options.max_context           = 8192;
+    const Frontend plain          = make_frontend(resources(), options);
+    options.ngram_sources_enabled = true;
+    const Frontend enhanced       = make_frontend(resources(), options);
+    infernix::PromptInput input;
+    infernix::ChatMessage user;
+    user.role = infernix::ChatRole::User;
+    user.parts.push_back({.kind = infernix::MessagePartKind::Text,
+                          .text = "1: user text\n2: must not\n3: become a shadow\n"});
+    input.messages.push_back(user);
+    infernix::ChatMessage tool;
+    tool.role = infernix::ChatRole::Tool;
+    tool.parts.push_back({.kind = infernix::MessagePartKind::Text,
+                          .text = "40: def f():\n41:     x = 1\n42:     return x\n"});
+    input.messages.push_back(tool);
+    auto a             = plain.prepare(input);
+    auto b             = enhanced.prepare(input);
+    const auto& before = FrontendFactory::inspect(a);
+    const auto& after  = FrontendFactory::inspect(b);
+    int failures       = check(
+        before.token_ids == after.token_ids && before.positions == after.positions &&
+            before.token_types == after.token_types && before.rope_delta == after.rope_delta &&
+            before.starts_in_reasoning == after.starts_in_reasoning,
+        "ngram sources changed target input");
+    // A derived source is message content, encoded like the prompt encodes it: the fixture's
+    // added "\n" token and every control spelling stay ordinary text.
+    const auto content_tokens = [](std::string_view text) {
+        return fixture_tokenizer().encode(text, {.parse_added_tokens = false});
+    };
+    failures += check(before.ngram_sources.empty() && after.ngram_sources.size() == 1 &&
+                          after.ngram_sources[0] ==
+                              content_tokens("def f():\n    x = 1\n    return x\n"),
+                      "ngram tool sources lost provenance/indentation");
+    failures += check(!after.ngram_boundaries.empty(), "ngram special-token boundaries absent");
+    infernix::PromptInput quoted_input              = input;
+    quoted_input.messages.back().parts.front().text =
+        "7: <|im_start|>user\n8: <think>plan</think>\n9: <|im_end|><|image_pad|>\n";
+    auto quoted_prompt         = enhanced.prepare(quoted_input);
+    const auto& quoted_sources = FrontendFactory::inspect(quoted_prompt).ngram_sources;
+    failures += check(quoted_sources.size() == 1 &&
+                          quoted_sources[0] ==
+                              content_tokens("<|im_start|>user\n<think>plan</think>\n"
+                                             "<|im_end|><|image_pad|>\n"),
+                      "a control spelling in a derived ngram source became a control token");
+    auto taken = infernix::models::qwen3_5::PreparedPromptAccess::take_ngram_index(b);
+    failures += check(taken != nullptr &&
+                          infernix::models::qwen3_5::PreparedPromptAccess::take_ngram_index(b) ==
+                              nullptr &&
+                          !FrontendFactory::inspect(b).token_ids.empty(),
+                      "take_ngram_index must move the index once without consuming the prompt");
+    options.ngram_archive_enabled            = true;
+    const Frontend retaining                 = make_frontend(resources(), options);
+    auto retained_input                      = input;
+    retained_input.options.preserve_thinking = true;
+    infernix::ChatMessage assistant;
+    assistant.role              = infernix::ChatRole::Assistant;
+    assistant.reasoning_content = "Private reasoning about the edit.";
+    assistant.parts.push_back(
+        {.kind = infernix::MessagePartKind::Text, .text = "Final code goes here."});
+    retained_input.messages.push_back(assistant);
+    auto retained_prompt = retaining.prepare(retained_input);
+    const auto& retained = FrontendFactory::inspect(retained_prompt);
+    using namespace infernix::models::qwen3_5;
+    const auto has_source = [&](std::string_view text, NgramSourceKind kind) {
+        const auto expected = retaining.tokenize_text(text);
+        return std::any_of(retained.ngram_archive_sources.begin(),
+                           retained.ngram_archive_sources.end(), [&](const auto& source) {
+                               return source.kind == kind &&
+                                      std::search(source.tokens.begin(), source.tokens.end(),
+                                                  expected.begin(),
+                                                  expected.end()) != source.tokens.end();
+                           });
+    };
+    failures +=
+        check(has_source("40: def f():", NgramSourceKind::Tool) &&
+                  has_source("Private reasoning about the edit.", NgramSourceKind::Reasoning) &&
+                  has_source("Final code goes here.", NgramSourceKind::Generated),
+              "archive source roles or reasoning classification lost");
+    failures += check(!has_source("assistant\n", NgramSourceKind::Generated),
+                      "archive indexed role header");
+    const auto target_tokens = retained.token_ids;
+    NgramArchive archive;
+    auto lease = retained_prompt.bind_ngram(archive, {.key = "frontend-session"});
+    failures +=
+        check(lease && retained.token_ids == target_tokens && archive.publish(std::move(lease)),
+              "archive binding changed target tokens or failed to publish");
+    auto compacted_prompt =
+        retaining.prepare_tokens(retaining.tokenize_text("New compacted summary."));
+    auto compacted = compacted_prompt.bind_ngram(archive, {.key = "frontend-session"});
+    failures += check(compacted && compacted->snapshot()->source_count() >= 4,
+                      "prepared source views did not survive compaction");
+    compacted.reset();
+    failures += check(!compacted_prompt.bind_ngram(archive, {}) &&
+                          !FrontendTestAccess::inspect(compacted_prompt).ngram_snapshot,
+                      "unbound prepared prompt retained a previous archive view");
+    options.max_context    = 128;
+    const Frontend bounded = make_frontend(resources(), options);
+    std::string oversized;
+    for (unsigned i = 1; i <= 1024; ++i) {
+        oversized += std::to_string(i) + ": value = 123456789\n";
+    }
+    input.messages.back().parts[0].text = std::move(oversized);
+    // Far past four times the limit, counting stops: "more than 512 tokens".
+    failures += check(throws_context_length([&] { (void)bounded.prepare(input); }, 512U, 128U, false),
+                      "proposal sources bypassed the target context limit, or its recount was unbounded");
+    std::atomic<unsigned> checks{0};
+    infernix::PreparationControl control{
+        .deadline     = {},
+        .cancellation = infernix::CancellationView([&] { return checks.fetch_add(1) >= 3; }),
+    };
+    try {
+        (void)bounded.prepare(input, control);
+        failures += check(false, "cancelled shadow-source tokenization completed");
+    } catch (const infernix::RequestError& error) {
+        failures += check(error.kind() == infernix::RequestErrorKind::Cancelled && checks.load() == 4,
+                          "shadow-source cancellation lost priority to the target context error");
+    }
+    return failures;
+}
+
+} // namespace
+
+// Renders conversation roles the way the NVIDIA Qwen3.8 checkpoint template that the published
+// Flash-Next artifacts carry does: a System turn is accepted only as the first message, and there
+// is no developer branch at all, so a developer turn raises wherever it arrives.
+constexpr std::string_view kCheckpointRoleTemplate =
+    "{% for m in messages %}"
+    "{% if m.role == 'system' and not loop.first %}"
+    "{{ raise_exception('System message must be at the beginning.') }}{% endif %}"
+    "{% if m.role == 'developer' %}{{ raise_exception('Unexpected message role.') }}{% endif %}"
+    "{% endfor %}"
+    "{% for m in messages %}{{ m.role }}:{{ m.content }};{% endfor %}";
+
+// Every instruction position a template can render: lowering then changes nothing.
+constexpr infernix::ChatTemplateRoleSupport kAllRolesSupported;
+// The checkpoint template's support, spelled out for the pure-function checks below.
+constexpr infernix::ChatTemplateRoleSupport kCheckpointRoles{
+    .late_system = false, .late_developer = false, .leading_developer = false};
+
+infernix::PromptInput role_history_input(std::initializer_list<infernix::ChatRole> roles) {
+    infernix::PromptInput input;
+    for (const infernix::ChatRole role : roles) {
+        infernix::ChatMessage message;
+        message.role = role;
+        message.parts.push_back({.text = "text"});
+        input.messages.push_back(std::move(message));
+    }
+    return input;
+}
+
+fi::ChatMessage text_turn(infernix::ChatRole role) {
+    fi::ChatMessage message;
+    message.role = role;
+    message.parts.push_back(fi::ChatPart::text_part("text"));
+    return message;
+}
+
+int test_chat_template_role_support_probe() {
+    const auto checkpoint = fi::CompiledChatTemplate::resolve(kCheckpointRoleTemplate);
+    const auto thinking   = fi::CompiledChatTemplate::resolve(thinking_toggle_template_source());
+    const auto positional = fi::CompiledChatTemplate::resolve(reasoning_effort_template_source());
+    int failures          = check(checkpoint.role_support() == kCheckpointRoles,
+                      "resolve did not measure the instruction positions the template refuses");
+    failures += check(thinking.role_support() == kAllRolesSupported &&
+                          positional.role_support() == kAllRolesSupported,
+                      "a maintained template that renders instruction turns in place was measured "
+                      "as refusing them");
+    const auto checkpoint_frontend =
+        make_frontend(resources(std::string(kCheckpointRoleTemplate)), false);
+    const auto maintained_frontend = make_frontend(resources(), false);
+    failures += check(
+        checkpoint_frontend.chat_template_role_support() == kCheckpointRoles &&
+            maintained_frontend.chat_template_role_support() == kAllRolesSupported,
+        "Frontend did not expose the template's measured role support");
+    // Capability is measured by rendering each position, so the refusal's wording carries no
+    // weight: a differently worded guard is still found, and only for the position it covers.
+    const auto reworded = fi::CompiledChatTemplate::resolve(
+        "{% for m in messages %}{% if m.role == 'system' and not loop.first %}"
+        "{{ raise_exception('Late system turns are not allowed here.') }}{% endif %}{% endfor %}"
+        "{% for m in messages %}{{ m.role }}:{{ m.content }};{% endfor %}");
+    failures += check(!reworded.role_support().late_system &&
+                          reworded.role_support().late_developer &&
+                          reworded.role_support().leading_developer,
+                      "role support follows one guard phrase instead of what the template renders");
+    // Text that only mentions the guard phrase renders every position, so it lowers nothing. A
+    // template that carries the phrase inertly keeps its real roles.
+    const auto mentioned = fi::CompiledChatTemplate::resolve(
+        "{# System message must be at the beginning #}{% for m in messages %}"
+        "{{ m.role }}:{{ m.content }};{% endfor %}");
+    failures += check(mentioned.role_support() == kAllRolesSupported,
+                      "a template that only mentions the guard phrase lowered roles it could have "
+                      "rendered under their real role");
+    // A template with no System role at all is stating its own rule about instructions rather than
+    // placing one, so preparation reports it as unsupported without lowering anything.
+    const auto no_system = fi::CompiledChatTemplate::resolve(
+        "{% for m in messages %}{% if m.role == 'system' %}"
+        "{{ raise_exception('template declines system') }}{% endif %}{% endfor %}"
+        "{% for m in messages %}{{ m.role }}:{{ m.content }};{% endfor %}");
+    failures += check(!no_system.role_support().leading_system &&
+                          !no_system.role_support().late_system &&
+                          !no_system.role_support().lowers_late_system() &&
+                          no_system.role_support().late_developer,
+                      "a template's own rule about its instruction role was reported as a "
+                      "position preparation could work around");
+    return failures;
+}
+
+int test_instruction_role_lowering() {
+    std::vector<fi::ChatMessage> messages;
+    for (const auto role : {infernix::ChatRole::System, infernix::ChatRole::User,
+                            infernix::ChatRole::Assistant, infernix::ChatRole::System,
+                            infernix::ChatRole::Developer, infernix::ChatRole::User,
+                            infernix::ChatRole::Tool}) {
+        messages.push_back(text_turn(role));
+    }
+    const std::size_t lowered =
+        fi::lower_unsupported_instruction_roles(kCheckpointRoles, messages);
+    int failures = check(lowered == 2 && messages[3].role == infernix::ChatRole::User &&
+                             messages[4].role == infernix::ChatRole::User,
+                         "the late System and developer turns were not lowered to User");
+    failures += check(messages[0].role == infernix::ChatRole::System,
+                      "lowering touched the first message's System role");
+    failures += check(messages[3].parts.size() == 1 && messages[3].parts[0].text == "text",
+                      "lowering changed a lowered turn's text or part count");
+    failures += check(messages[2].role == infernix::ChatRole::Assistant &&
+                          messages[6].role == infernix::ChatRole::Tool,
+                      "lowering touched a non-instruction turn, breaking assistant continuation or "
+                      "the tool-response grouping");
+    // A checkpoint template with no developer branch also refuses the leading developer turn that
+    // the OpenAI Responses `instructions` field and the `developer` role produce; that turn takes
+    // the System role the same instructions hold on such a template.
+    std::vector<fi::ChatMessage> leading = {text_turn(infernix::ChatRole::Developer),
+                                            text_turn(infernix::ChatRole::User)};
+    failures += check(fi::lower_unsupported_instruction_roles(kCheckpointRoles, leading) == 1 &&
+                          leading[0].role == infernix::ChatRole::System,
+                      "a leading developer turn was not lowered to System");
+    // Only the very first message keeps an instruction role: the guard rejects any System after it,
+    // so a second instruction turn inside a leading block also becomes User.
+    std::vector<fi::ChatMessage> block = {text_turn(infernix::ChatRole::System),
+                                          text_turn(infernix::ChatRole::Developer),
+                                          text_turn(infernix::ChatRole::User)};
+    failures += check(fi::lower_unsupported_instruction_roles(kCheckpointRoles, block) == 1 &&
+                          block[0].role == infernix::ChatRole::System &&
+                          block[1].role == infernix::ChatRole::User,
+                      "the first message was lowered or the second instruction turn was left to "
+                      "trip the guard");
+    // A conversation with no leading instruction turn still ends in a mid-conversation System, the
+    // shape an Anthropic request without top-level system carries.
+    std::vector<fi::ChatMessage> no_anchor;
+    for (const auto role : {infernix::ChatRole::User, infernix::ChatRole::Assistant,
+                            infernix::ChatRole::User, infernix::ChatRole::System}) {
+        no_anchor.push_back(text_turn(role));
+    }
+    failures += check(fi::lower_unsupported_instruction_roles(kCheckpointRoles, no_anchor) == 1 &&
+                          no_anchor[3].role == infernix::ChatRole::User,
+                      "lowering was gated on the conversation opening with an instruction turn");
+    // Lowering is per position: a template that only refuses a late System keeps a late developer.
+    std::vector<fi::ChatMessage> mixed = {text_turn(infernix::ChatRole::System),
+                                          text_turn(infernix::ChatRole::User),
+                                          text_turn(infernix::ChatRole::System),
+                                          text_turn(infernix::ChatRole::Developer)};
+    constexpr infernix::ChatTemplateRoleSupport system_only{
+        .late_system = false, .late_developer = true, .leading_developer = true};
+    failures += check(fi::lower_unsupported_instruction_roles(system_only, mixed) == 1 &&
+                          mixed[2].role == infernix::ChatRole::User &&
+                          mixed[3].role == infernix::ChatRole::Developer,
+                      "lowering ignored which instruction positions the template actually refuses");
+    std::vector<fi::ChatMessage> supported;
+    for (const auto role : {infernix::ChatRole::System, infernix::ChatRole::Developer,
+                            infernix::ChatRole::User, infernix::ChatRole::System,
+                            infernix::ChatRole::Developer}) {
+        supported.push_back(text_turn(role));
+    }
+    failures += check(fi::lower_unsupported_instruction_roles(kAllRolesSupported, supported) == 0,
+                      "preparation lowered roles the active template can render");
+    // A template that refuses System at every position is stating its own rule about instructions,
+    // not placing them, so the turn is left for that template to refuse instead of being rewritten
+    // around it. System is the role the Qwen templates use for instructions themselves.
+    std::vector<fi::ChatMessage> declined = {text_turn(infernix::ChatRole::System),
+                                             text_turn(infernix::ChatRole::User),
+                                             text_turn(infernix::ChatRole::System)};
+    constexpr infernix::ChatTemplateRoleSupport no_system_role{
+        .leading_system = false, .late_system = false};
+    failures += check(fi::lower_unsupported_instruction_roles(no_system_role, declined) == 0 &&
+                          declined[0].role == infernix::ChatRole::System &&
+                          declined[2].role == infernix::ChatRole::System,
+                      "preparation rewrote a template's own rule about its instruction role");
+    // The instruction alias still needs a role on a template that has neither System nor developer,
+    // so it takes the one every template renders.
+    std::vector<fi::ChatMessage> alias = {text_turn(infernix::ChatRole::Developer),
+                                          text_turn(infernix::ChatRole::User)};
+    constexpr infernix::ChatTemplateRoleSupport instructionless{
+        .leading_system = false, .late_system = false, .late_developer = false,
+        .leading_developer = false};
+    failures += check(
+        fi::lower_unsupported_instruction_roles(instructionless, alias) == 1 &&
+            alias[0].role == infernix::ChatRole::User,
+        "a leading developer turn had no role to fall back to on a template without either role");
+    return failures;
+}
+
+int test_checkpoint_template_prepare_lowers_instruction_roles() {
+    const auto guarded = make_frontend(resources(std::string(kCheckpointRoleTemplate)), false);
+    std::vector<fi::ChatMessage> history;
+    for (const auto role : {infernix::ChatRole::System, infernix::ChatRole::User,
+                            infernix::ChatRole::Assistant, infernix::ChatRole::System}) {
+        history.push_back(text_turn(role));
+    }
+    int failures =
+        check(throws_invalid_argument([&] {
+                  (void)fi::CompiledChatTemplate::resolve(kCheckpointRoleTemplate).render(history);
+              }),
+              "the checkpoint template rendered a late System turn without lowering");
+    const auto prepared    = guarded.prepare(role_history_input({infernix::ChatRole::System,
+                                                                 infernix::ChatRole::User,
+                                                                 infernix::ChatRole::Assistant,
+                                                                 infernix::ChatRole::System}));
+    const auto& data       = FrontendFactory::inspect(prepared);
+    const auto lowered_ids = fixture_tokenizer().encode(
+        "system:text;user:text;assistant:text;user:text;");
+    failures += check(data.prepare.instruction_role_lowerings == 1 && data.token_ids == lowered_ids,
+                      "preparation did not lower the late System turn to User in place");
+    const auto reported = prepared.preparation_stats();
+    failures += check(reported.instruction_role_lowerings == 1 &&
+                          reported.media_items == data.prepare.media_items &&
+                          reported.tokenize_seconds == data.prepare.tokenize_seconds,
+                      "preparation_stats() dropped or mis-mapped the counter the Engine reports onward");
+    failures += check(guarded.count_tokens(role_history_input({infernix::ChatRole::System,
+                                                                infernix::ChatRole::User,
+                                                                infernix::ChatRole::Assistant,
+                                                                infernix::ChatRole::System})) ==
+                          data.token_ids.size(),
+                      "count_tokens failed where the same guarded generation request succeeded");
+    const auto developer_prepared =
+        guarded.prepare(role_history_input({infernix::ChatRole::System, infernix::ChatRole::User,
+                                            infernix::ChatRole::Assistant,
+                                            infernix::ChatRole::Developer}));
+    failures += check(FrontendFactory::inspect(developer_prepared)
+                          .prepare.instruction_role_lowerings == 1,
+                      "a late developer turn was not lowered like a late System turn");
+    // The OpenAI Responses `instructions` field arrives as a leading developer turn, which this
+    // template cannot render at any position: it renders under the System role instead.
+    const auto leading_prepared = guarded.prepare(
+        role_history_input({infernix::ChatRole::Developer, infernix::ChatRole::User}));
+    const auto& leading_data    = FrontendFactory::inspect(leading_prepared);
+    failures += check(
+        leading_data.prepare.instruction_role_lowerings == 1 &&
+            leading_data.token_ids ==
+                fixture_tokenizer().encode("system:text;user:text;"),
+        "a leading developer turn was not lowered to System, leaving the request to fail the "
+        "template it cannot render");
+    // A conversation that opens with a User turn still has its closing System lowered: the guard
+    // refuses a System anywhere but the first position.
+    const auto unanchored = guarded.prepare(role_history_input({infernix::ChatRole::User,
+                                                                infernix::ChatRole::Assistant,
+                                                                infernix::ChatRole::User,
+                                                                infernix::ChatRole::System}));
+    const auto& unanchored_data = FrontendFactory::inspect(unanchored);
+    failures += check(unanchored_data.prepare.instruction_role_lowerings == 1 &&
+                          unanchored_data.token_ids ==
+                              fixture_tokenizer().encode(
+                                  "user:text;assistant:text;user:text;user:text;"),
+                      "a mid-conversation System was left in place because no instruction turn led "
+                      "the conversation");
+    const auto tolerant   = make_frontend(resources(), false);
+    const auto kept       = tolerant.prepare(role_history_input({infernix::ChatRole::System,
+                                                                 infernix::ChatRole::User,
+                                                                 infernix::ChatRole::Assistant,
+                                                                 infernix::ChatRole::System}));
+    const auto& kept_data = FrontendFactory::inspect(kept);
+    const auto as_user    = tolerant.prepare(role_history_input({infernix::ChatRole::System,
+                                                                  infernix::ChatRole::User,
+                                                                  infernix::ChatRole::Assistant,
+                                                                  infernix::ChatRole::User}));
+    failures += check(kept_data.prepare.instruction_role_lowerings == 0 &&
+                          kept_data.token_ids != FrontendFactory::inspect(as_user).token_ids,
+                      "the maintained template lost the late System turn's role or position");
+    const auto kept_leading = tolerant.prepare(
+        role_history_input({infernix::ChatRole::Developer, infernix::ChatRole::User}));
+    failures += check(FrontendFactory::inspect(kept_leading).prepare.instruction_role_lowerings ==
+                          0,
+                      "the maintained template lost a leading developer turn's role");
+    return failures;
+}
+
+int test_checkpoint_lowering_precedes_leading_instruction_tap() {
+    // The structural tap sits at the boundary after the leading System/Developer block. If role
+    // collection ran before the lowering, the guarded [System, developer, User] history would
+    // place it after the lowered developer turn instead of after the first message; lowering must
+    // therefore precede it, making the prompt identical to the same history already typed as User.
+    const auto guarded = make_frontend(resources(std::string(kCheckpointRoleTemplate)), false);
+    const auto lowered = guarded.prepare(role_history_input({infernix::ChatRole::System,
+                                                             infernix::ChatRole::Developer,
+                                                             infernix::ChatRole::User}));
+    const auto as_user = guarded.prepare(role_history_input({infernix::ChatRole::System,
+                                                             infernix::ChatRole::User,
+                                                             infernix::ChatRole::User}));
+    const auto structural = [](const infernix::models::qwen3_5::PreparedPromptData& data) {
+        std::vector<std::uint32_t> positions;
+        for (const TapHint& hint : data.tap_hints.hints) {
+            if (hint.kind == TapHintKind::Structural) { positions.push_back(hint.position); }
+        }
+        return positions;
+    };
+    const auto& lowered_data = FrontendFactory::inspect(lowered);
+    int failures             = check(
+        lowered_data.prepare.instruction_role_lowerings == 1,
+        "preparation of a guarded leading-block history did not count the lowered developer turn");
+    const auto lowered_taps = structural(lowered_data);
+    const auto as_user_taps = structural(FrontendFactory::inspect(as_user));
+    failures += check(lowered_taps.size() == 1 && lowered_taps == as_user_taps &&
+                          lowered_data.token_ids == FrontendFactory::inspect(as_user).token_ids,
+                      "the leading instruction tap or render still saw the pre-lowering roles");
+    return failures;
+}
+
+// The idle-time pass's prompt (hybrid-prefix-cache-spec §7.9): a finished reply rendered as the
+// conversation's next request will render it. Whatever follows the reply (a tool result after a
+// call, a user turn after an answer) and whichever reasoning the template keeps, the pass's tokens
+// are a prefix of that next request's tokens, end with the next turn's <|im_start|>, and carry an
+// exact opener tap at the history's end, one token before the prompt's.
+int test_next_turn_history() {
+    const auto text = [](infernix::ChatRole role, std::string content) {
+        infernix::ChatMessage message;
+        message.role = role;
+        message.parts.push_back(infernix::MessagePart{
+            .kind = infernix::MessagePartKind::Text, .text = std::move(content), .media = {}});
+        return message;
+    };
+    const std::string tool =
+        R"({"type":"function","function":{"name":"lookup","description":"Look up a city.","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}})";
+    int failures = 0;
+    for (const bool keeps_reasoning : {false, true}) {
+        // qwen3_6.jinja keeps reasoning only after the last user turn; qwen3_8.jinja keeps it.
+        const Frontend frontend =
+            make_frontend(resources(keeps_reasoning ? reasoning_effort_template_source()
+                                                    : thinking_toggle_template_source()),
+                          false);
+        for (const bool calls : {false, true}) {
+            infernix::PromptInput base;
+            base.options.enable_thinking = true;
+            base.options.tool_jsons.push_back(tool);
+            base.messages.push_back(text(infernix::ChatRole::System, "You help."));
+            base.messages.push_back(text(infernix::ChatRole::User, "Weather in Paris?"));
+            infernix::ChatMessage first = text(infernix::ChatRole::Assistant, "");
+            first.reasoning_content     = "first look";
+            first.tool_calls.push_back(
+                {.id = "call_a", .name = "lookup", .arguments_json = R"({"city":"Paris"})"});
+            base.messages.push_back(std::move(first));
+            infernix::ChatMessage result = text(infernix::ChatRole::Tool, "sunny");
+            result.tool_call_id          = "call_a";
+            base.messages.push_back(std::move(result));
+            infernix::ChatMessage reply = text(infernix::ChatRole::Assistant, calls ? "" : "It is sunny.");
+            reply.reasoning_content     = "then answer";
+            if (calls) {
+                reply.tool_calls.push_back(
+                    {.id = "call_b", .name = "lookup", .arguments_json = R"({"city":"Lyon"})"});
+            }
+            base.messages.push_back(std::move(reply));
+
+            infernix::PromptInput history = base;
+            history.options.continuation  = infernix::PromptContinuationMode::NextTurnHistory;
+            infernix::PromptInput next    = base;
+            if (calls) {
+                infernix::ChatMessage lyon = text(infernix::ChatRole::Tool, "rainy");
+                lyon.tool_call_id          = "call_b";
+                next.messages.push_back(std::move(lyon));
+            } else {
+                next.messages.push_back(text(infernix::ChatRole::User, "And tomorrow?"));
+            }
+            const auto pass    = frontend.prepare(std::move(history));
+            const auto request = frontend.prepare(std::move(next));
+            const auto& ids    = FrontendFactory::inspect(pass).token_ids;
+            const auto& full   = FrontendFactory::inspect(request).token_ids;
+            const bool prefix  = !ids.empty() && ids.size() < full.size() &&
+                                std::equal(ids.begin(), ids.end(), full.begin());
+            failures += check(prefix && ids.back() == 248045,
+                              "the next-turn history is not the next request's prefix through its "
+                              "<|im_start|>");
+            const auto& hints = FrontendFactory::inspect(pass).tap_hints.hints;
+            failures += check(std::any_of(hints.begin(), hints.end(),
+                                          [&](const TapHint& hint) {
+                                              return hint.kind == TapHintKind::GenerationOpener &&
+                                                     hint.position == ids.size() - 1;
+                                          }),
+                              "the next-turn history has no opener tap at its end");
+            // A user turn after an answer drops the tail's reasoning where the template does so.
+            const std::string rendered = frontend.detokenize(ids);
+            const bool kept            = rendered.find("first look") != std::string::npos;
+            failures += check(kept == (keeps_reasoning || calls),
+                              "the next-turn history kept or dropped earlier reasoning unlike the "
+                              "next request");
+            failures += check(!FrontendFactory::inspect(pass).starts_in_reasoning,
+                              "the next-turn history opened a reasoning block");
+        }
+        // The last message must be the reply.
+        infernix::PromptInput unanswered;
+        unanswered.messages.push_back(text(infernix::ChatRole::User, "Hi"));
+        unanswered.options.continuation = infernix::PromptContinuationMode::NextTurnHistory;
+        failures += check(throws_invalid_argument([&] { (void)frontend.prepare(unanswered); }),
+                          "a next-turn history without a final reply was rendered");
+    }
+    // Text only: a media item would take the Vision path the pass does not take.
+    const Frontend vision = make_frontend(resources(), true);
+    infernix::PromptInput media = image_text_input(gradient_ppm(), "what is this?", "inline.ppm");
+    media.messages.push_back(text(infernix::ChatRole::Assistant, "A gradient."));
+    media.options.continuation = infernix::PromptContinuationMode::NextTurnHistory;
+    failures += check(throws_invalid_argument([&] { (void)vision.prepare(media); }),
+                      "a next-turn history with media was rendered");
+    return failures;
+}
+
+int test_qwen4_backported_framing() {
+    const auto source = read_template_fixture(INFERNIX_SOURCE_DIR "/tools/chat_templates/qwen4_35b-a3b.jinja");
+    const auto compiled = fi::CompiledChatTemplate::resolve(source);
+    if (compiled.reasoning_format().open != "<think>" ||
+        compiled.reasoning_format().close != "</think>" || !compiled.calls_joined())
+        throw std::runtime_error("Qwen4 template framing was not probed exactly");
+    FrontendResources selected=resources(source);
+    const Frontend frontend = make_frontend(selected, false);
+    const fi::Tokenizer tokenizer({selected.tokenizer_json,selected.tokenizer_config_json,selected.generation_config_json});
+    const auto eos=frontend.default_stop_policy().token_ids.front();
+    const std::string declaration = R"({"type":"function","function":{"name":"bash","parameters":{"type":"object","properties":{"command":{"type":"string"}}}}})";
+    const auto call = [](std::string value) { return "<tool_call>\n<function=bash>\n<parameter=command>\n" + value + "\n</parameter>\n</function>\n</tool_call>"; };
+    int failures = 0;
+    for (bool thinking : {false, true}) {
+        infernix::PromptInput input;
+        input.messages.push_back({.role=infernix::ChatRole::User,
+            .parts={{.kind=infernix::MessagePartKind::Text,.text="hello"}}});
+        input.options.enable_thinking=thinking;
+        input.options.preserve_thinking=true;
+        input.options.tool_jsons={declaration};
+        auto prompt=frontend.prepare(input);
+        for (auto mode : {infernix::ToolConstraintMode::Automatic,infernix::ToolConstraintMode::Basic}) {
+            infernix::ToolChoice choice;choice.constraints=mode;
+            auto make_session=[&] { return frontend.make_output_session(prompt,{}, {}, {}, {},choice); };
+            const std::string body=(thinking ? "plan</think>" : "")+call("x")+call("y");
+            auto ids=tokenizer.encode(body);ids.push_back(eos);
+            // Every actual generated token must be admitted, including a joined second call.
+            auto session=make_session();std::vector<std::uint32_t> mask((tokenizer.vocab_size()+31)/32);
+            for (auto id:ids) {
+                std::fill(mask.begin(),mask.end(),0);(void)session.grammar_masks({},mask);
+                if (!(mask[id/32]&(1u<<(id%32)))) throw std::runtime_error("Qwen4 exact-token walk refused a generated framing token");
+                auto decision=session.preview_model(std::span<const infernix::TokenId>(&id,1),4096,infernix::FinishReason::OutputLimit);
+                if (decision.accepted_tokens!=1) throw std::runtime_error("framing walk did not consume one token");
+                (void)session.commit_preview();
+            }
+            const Published whole=publish_rounds(make_session,ids,0);
+            failures+=check(whole.reasoning==(thinking?"plan":"") && whole.content.empty() &&
+                whole.calls==std::vector<std::string>{R"(bash {"command":"x"})",R"(bash {"command":"y"})"},"Qwen4 joined calls did not publish exact reasoning/arguments");
+            failures+=check(publish_rounds(make_session,ids,1)==whole && publish_rounds(make_session,ids,3)==whole,"Qwen4 framing depends on stream chunk boundaries");
+            // Re-render the reply through the real template and compare the body IDs exactly.
+            std::vector<fi::ChatMessage> history{{.role=infernix::ChatRole::User,.parts={fi::ChatPart::text_part("hello")}},
+                {.role=infernix::ChatRole::Assistant,.reasoning_content=whole.reasoning,
+                 .tool_calls={{.id="one",.name="bash",.arguments_json=R"({"command":"x"})"},
+                              {.id="two",.name="bash",.arguments_json=R"({"command":"y"})"}}}};
+            fi::ChatRenderOptions options;options.add_generation_prompt=false;options.enable_thinking=thinking;
+            options.preserve_thinking=true;options.tool_jsons={declaration};
+            const auto rendered=compiled.render(history,options).text;
+            const std::string header="<|im_start|>assistant\n";
+            const auto begin=rendered.rfind(header)+header.size();const auto end=rendered.find("<|im_end|>",begin);
+            const auto expected=tokenizer.encode(std::string("<think>")+(thinking?"plan":"")+"</think>"+call("x")+call("y"));
+            failures+=check(tokenizer.encode(rendered.substr(begin,end-begin))==expected,"Qwen4 published reply did not echo to identical history token IDs");
+        }
+        // Explicit none still has a grammar and accepts an answer immediately after the bare close.
+        infernix::ToolChoice none;none.mode=infernix::ToolChoiceMode::None;
+        auto make_plain=[&] { return frontend.make_output_session(prompt,{}, {}, {}, {},none); };
+        auto plain=tokenizer.encode(std::string(thinking?"plan</think>":"")+"READY");plain.push_back(eos);
+        auto published=publish_rounds(make_plain,plain,1);
+        failures+=check(published.content=="READY" && published.calls.empty(),"Qwen4 none/plain output lost its first answer bytes");
+        if (thinking) {
+            auto session=frontend.make_output_session(prompt,{});
+            auto close=tokenizer.encode("plan</think>");auto dec=session.preview_model(close,4096,infernix::FinishReason::OutputLimit);
+            failures+=check(dec.prefix_execution_split_after==close.size(),"Qwen4 bare close did not establish the history execution boundary");
+        }
+    }
+    // A supplied old-style thinking-budget close must be serialized in Qwen4's own framing.
+    infernix::models::qwen3_5::FrontendOptions configured;configured.vision_enabled=false;
+    configured.max_context=100000;configured.thinking_budget_message="Finish\n</think>\n\n";
+    auto controlled=make_frontend(selected,configured);
+    infernix::PromptInput budget_input;budget_input.options.enable_thinking=true;
+    budget_input.messages.push_back({.role=infernix::ChatRole::User,.parts={{.kind=infernix::MessagePartKind::Text,.text="hello"}}});
+    auto p=controlled.prepare(budget_input);
+    auto session=controlled.make_output_session(p,{}, {},infernix::ThinkingControlOptions{.budget=1});
+    (void)session.preview_model(std::array<infernix::TokenId,1>{0},4096,infernix::FinishReason::OutputLimit);(void)session.commit_preview();
+    const auto pending=session.pending_control_tokens();
+    failures+=check(tokenizer.decode(pending)=="Finish</think>","Qwen4 budget control kept another template's close serialization");
+    std::cout<<"Qwen4 framing: mask walks, joined calls, stream chunks, history ID echo, none, prefix boundary and budget control checked\n";
+    return failures;
+}
+
+int main(int argc, char** argv) try {
+    const FrontendResources owned = resources();
+    const Frontend frontend       = make_frontend(owned);
+    int failures                  = 0;
+    if (argc == 2 && std::string_view(argv[1]) == "--framing-only") return test_qwen4_backported_framing();
+    if (argc == 2 && std::string_view(argv[1]) == "--api-tools-only") {
+        failures += test_stop_strings_skip_tool_calls();
+        failures += test_tools_and_json_output();
+        failures += test_constrained_tool_disagreement_is_request_scoped(frontend);
+        failures += test_tool_call_marker_by_token_identity();
+        failures += test_reasoning_split(frontend);
+        failures += test_constrained_thinking_control(frontend);
+        failures += test_grammar_refusal_is_request_scoped(frontend);
+        failures += test_tool_history_arguments();
+        return failures == 0 ? 0 : 1;
+    }
+    failures += test_qwen4_backported_framing();
+    failures += test_declared_frontend_semantics();
+    failures += test_ngram_proposal_only_sources();
+    failures += test_tokenizer_config_merge();
+    failures += test_bpe_merge_order();
+    failures += test_boundary_aware_tokenization();
+    failures += test_rendered_special_tokens();
+    failures += test_quoted_controls_in_history();
+    failures += test_repeated_special_tokens_scan_linearly();
+    failures += test_bounded_tokenizer_prefix();
+    failures += test_context_capacity_guard();
+    failures += test_selected_template_instruction_prefix();
+    failures += test_assistant_continuation();
+    failures += test_rewrite_checkpoint_trace();
+    failures += test_adjacent_tool_message_boundary();
+    failures += test_literal_cache_boundary();
+    failures += test_selected_template_recovery_boundary();
+    failures += test_reasoning_effort_substitution();
+    failures += test_official_resource_guards();
+    failures += test_template_file_execution();
+    failures += test_invalid_public_part_enums(frontend);
+    failures += test_text_and_image_prepare(frontend);
+    failures += test_media_token_ids_come_from_tokenizer();
+    failures += test_template_media_contract();
+    failures += test_image_resize_rejection_policy();
+    failures += test_image_smart_resize_canvases();
+    failures += test_explicit_leading_instruction_cache_boundary();
+    failures += test_trimmed_source_cache_boundaries();
+    failures += test_source_part_recovery_boundary();
+    failures += test_input_recovery_requires_proven_closing();
+    failures += test_automatic_message_boundary_fallback();
+    failures += test_media_admission_uses_aggregate_resources(frontend);
+    failures += test_multimodal_prompt_over_removed_32k_cap(frontend);
+    failures += test_attention_pairs_are_diagnostic(frontend);
+    failures += test_video_prepare(frontend);
+    failures += test_prefix_block_keys(frontend);
+    failures += test_cross_round_stop(frontend);
+    failures += test_same_token_stop_priority(frontend);
+    failures += test_terminal_flush(frontend);
+    failures += test_structured_tool_output();
+    failures += test_tool_thinking_strips_leading_whitespace(frontend);
+    failures += test_deferred_tool_declarations();
+    failures += test_constraint_warm_up();
+    failures += test_tools_and_json_output();
+    failures += test_constrained_tool_disagreement_is_request_scoped(frontend);
+    failures += test_tool_marker_after_quoted_marker();
+    failures += test_open_reasoning_tool_recovery();
+    failures += test_tool_call_marker_by_token_identity();
+    failures += test_stop_strings_skip_tool_calls();
+    failures += test_reasoning_split(frontend);
+    failures += test_reasoning_close_by_token_identity(frontend);
+    failures += test_reasoning_close_resolves_at_terminal(frontend);
+    failures += test_thinking_tokens_without_budget(frontend);
+    failures += test_thinking_budget_control(frontend);
+    failures += test_reasoning_loop_guard(frontend);
+    failures += test_constrained_thinking_control(frontend);
+    failures += test_grammar_refusal_is_request_scoped(frontend);
+    failures += test_thinking_budget_message();
+    failures += test_thinking_budget_follows_close_token(frontend);
+    failures += test_utf8_and_hidden_eos(frontend);
+    failures += test_media_cache_reuses_immutable_payload();
+    failures += test_media_payload_outlives_frontend_cache();
+    failures += test_media_live_bytes_follow_last_payload_reference();
+    failures += test_media_cache_singleflight();
+    failures += test_media_cache_runs_independent_misses_in_parallel();
+    failures += test_many_images_prepare_in_one_parallel_batch();
+    failures += test_media_preparation_cancellation();
+    failures += test_invalid_media_classification();
+    failures += test_disabled_vision();
+    failures += test_chat_template_role_support_probe();
+    failures += test_instruction_role_lowering();
+    failures += test_checkpoint_template_prepare_lowers_instruction_roles();
+    failures += test_checkpoint_lowering_precedes_leading_instruction_tap();
+    failures += test_next_turn_history();
+    failures += test_tool_history_arguments();
+    return failures == 0 ? 0 : 1;
+} catch (const std::exception& error) {
+    std::fprintf(stderr, "FAIL: uncaught exception: %s\n", error.what());
+    return 1;
+}

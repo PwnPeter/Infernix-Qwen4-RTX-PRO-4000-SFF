@@ -1,0 +1,393 @@
+// NgramVolume::read_rows on a synthetic volume (n-gram step S1, design §19.3.4). The oracle is the
+// closed-form row contents f(r, k), never the volume: random rows, duplicates and rows sharing a block
+// read each distinct block once (counters), more than 64 distinct blocks wrap the ring, a second
+// call hits the host cache, two rows of one cache slot both return their own bytes, a row past the
+// table throws, and a volume of the wrong size is refused at open. A call of thousands of distinct
+// blocks (a prefill chunk) takes the multi-threaded route: the same oracle, counters and cache.
+// resolve_ngram_volume accepts a volume of any format in place of the artifact's table and refuses mismatches.
+
+#include "models/qwen4_exp/program/ngram_volume.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <optional>
+#include <random>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace q4 = infernix::models::qwen4_exp;
+
+namespace {
+
+constexpr std::uint32_t kRowBytes = 16;
+constexpr std::uint32_t kBlockBytes = 4096;
+constexpr std::uint32_t kRowsPerBlock = kBlockBytes / kRowBytes;
+constexpr std::uint64_t kRows = 1ULL << 21; // twice the cache's slots: slot collisions exist
+
+std::uint8_t f(std::uint64_t row, std::size_t k) { return static_cast<std::uint8_t>((row * 29U + k * 13U + 7U) & 0xFFU); }
+
+int failures = 0;
+
+void check(bool ok, const std::string& what) {
+    if (!ok) {
+        std::fprintf(stderr, "FAIL: %s\n", what.c_str());
+        ++failures;
+    }
+}
+
+template <class T>
+void put(std::vector<std::byte>& header, std::size_t at, T value) {
+    std::memcpy(header.data() + at, &value, sizeof(T));
+}
+
+q4::NgramTableConfig make_volume(const std::filesystem::path& path) {
+    q4::NgramTableConfig table;
+    table.rows           = kRows;
+    table.row_bytes      = kRowBytes;
+    table.rows_per_block = kRowsPerBlock;
+    table.block_bytes    = kBlockBytes;
+    table.header_bytes   = 4096;
+    table.blocks         = kRows / kRowsPerBlock;
+    table.file_bytes     = table.header_bytes + table.blocks * kBlockBytes;
+    for (std::size_t i = 0; i < table.volume_id.size(); ++i) { table.volume_id[i] = static_cast<std::uint8_t>(i * 17); }
+    std::vector<std::byte> header(4096);
+    std::memcpy(header.data(), "NINFERNG", 8);
+    put<std::uint32_t>(header, 8, 1);
+    put<std::uint32_t>(header, 12, table.header_bytes);
+    put<std::uint64_t>(header, 16, table.rows);
+    put<std::uint32_t>(header, 24, table.row_bytes);
+    put<std::uint32_t>(header, 28, table.rows_per_block);
+    put<std::uint32_t>(header, 32, table.block_bytes);
+    put<std::uint64_t>(header, 36, table.blocks);
+    std::memcpy(header.data() + 44, table.volume_id.data(), 16);
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(header.data()), static_cast<std::streamsize>(header.size()));
+    std::vector<std::uint8_t> block(kBlockBytes);
+    for (std::uint64_t b = 0; b < table.blocks; ++b) {
+        for (std::uint32_t r = 0; r < kRowsPerBlock; ++r) {
+            for (std::uint32_t k = 0; k < kRowBytes; ++k) { block[r * kRowBytes + k] = f(b * kRowsPerBlock + r, k); }
+        }
+        out.write(reinterpret_cast<const char*>(block.data()), static_cast<std::streamsize>(block.size()));
+    }
+    return table;
+}
+
+bool rows_match(std::span<const std::uint32_t> rows, const std::vector<std::byte>& out) {
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        for (std::uint32_t k = 0; k < kRowBytes; ++k) {
+            if (static_cast<std::uint8_t>(out[i * kRowBytes + k]) != f(rows[i], k)) { return false; }
+        }
+    }
+    return true;
+}
+
+std::vector<std::byte> read(q4::NgramVolume& volume, const std::vector<std::uint32_t>& rows) {
+    std::vector<std::byte> out(rows.size() * kRowBytes);
+    volume.read_rows(rows, out);
+    return out;
+}
+
+std::uint64_t distinct_blocks(const std::vector<std::uint32_t>& rows) {
+    std::set<std::uint32_t> blocks;
+    for (const auto r : rows) { blocks.insert(r / kRowsPerBlock); }
+    return blocks.size();
+}
+
+// A volume header alone (resolve_ngram_volume reads nothing else): rows of `row_bytes`, as the
+// converter lays them out, with `id`, an FP8 scale word (0: none recorded), the row format tag (0: a
+// volume written before the tag) and an NVFP4 multiplier (FP32 bits).
+void write_header(const std::filesystem::path& path, std::uint64_t rows, std::uint32_t row_bytes, std::uint8_t id,
+                  std::uint16_t scale = 0, std::uint16_t tag = 0, std::uint32_t multiplier = 0) {
+    std::vector<std::byte> header(4096);
+    const std::uint32_t per_block = row_bytes == 0 ? 1 : kBlockBytes / row_bytes; // 0: a corrupt header
+    std::memcpy(header.data(), "NINFERNG", 8);
+    put<std::uint32_t>(header, 8, 1);
+    put<std::uint32_t>(header, 12, 4096);
+    put<std::uint64_t>(header, 16, rows);
+    put<std::uint32_t>(header, 24, row_bytes);
+    put<std::uint32_t>(header, 28, per_block);
+    put<std::uint32_t>(header, 32, kBlockBytes);
+    put<std::uint64_t>(header, 36, (rows + per_block - 1) / per_block);
+    std::memset(header.data() + 44, id, 16);
+    put<std::uint16_t>(header, 60, scale);
+    put<std::uint16_t>(header, 62, tag);
+    put<std::uint32_t>(header, 64, multiplier);
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(header.data()), static_cast<std::streamsize>(header.size()));
+}
+
+// resolve_ngram_volume: the artifact's own volume (its format and id) keeps the artifact's table; a
+// volume of the same table geometry in any of the four formats (FP8 rows of the head width, IQ4_NL
+// blocks of 18 bytes per 32, BF16 rows of twice the width, NVFP4 codes and block scales) replaces any
+// artifact's table with its own geometry and id, an FP8 one only with a scale and an NVFP4 one only with
+// a multiplier in its header; another row count or row size is refused. The header's format tag decides
+// the format (NVFP4 rows have IQ4_NL's 90 bytes); a volume written before the tag is read by row size.
+void test_resolve(const std::filesystem::path& path) {
+    constexpr std::uint64_t rows        = 100'003;
+    constexpr std::uint16_t kScale      = 0x3A83;     // a positive normal BF16 value
+    constexpr std::uint32_t kMultiplier = 0x380B6B3CU; // a positive normal FP32 value
+    const q4::NgramRowFormat formats[]  = {q4::NgramRowFormat::Fp8E4m3, q4::NgramRowFormat::Iq4Nl,
+                                           q4::NgramRowFormat::Bf16, q4::NgramRowFormat::Nvfp4};
+    const std::uint32_t row_bytes[]     = {160, 90, 320, 90};
+    const auto scale_of = [&](int format) { return formats[format] == q4::NgramRowFormat::Fp8E4m3 ? kScale : std::uint16_t{0}; };
+    const auto multiplier_of = [&](int format) {
+        return formats[format] == q4::NgramRowFormat::Nvfp4 ? kMultiplier : std::uint32_t{0};
+    };
+    for (int own = 0; own < 4; ++own) {
+        q4::PleConfig ple;
+        ple.embed_dim             = 2560;
+        ple.ngram.ngram_size      = 3;
+        ple.ngram.heads_per_ngram = 8; // 16 heads of 160
+        ple.table.format          = formats[own];
+        ple.table.rows            = rows;
+        ple.table.row_bytes       = row_bytes[own];
+        ple.table.volume_id.fill(0xAA);
+        const std::string name = "artifact table " + std::to_string(own) + ": ";
+        const auto refused = [&] {
+            try {
+                (void)q4::resolve_ngram_volume(path, ple);
+            } catch (const std::runtime_error&) { return true; }
+            return false;
+        };
+
+        write_header(path, rows, row_bytes[own], 0xAA, 0, static_cast<std::uint16_t>(own + 1), multiplier_of(own));
+        const q4::NgramTableConfig mine = q4::resolve_ngram_volume(path, ple);
+        check(mine.format == formats[own] && mine.volume_id == ple.table.volume_id && !mine.fp8_scale &&
+                  !mine.nvfp4_scale,
+              name + "the artifact's own volume keeps its table (and its own scale)");
+        for (int other = 0; other < 4; ++other) {
+            // Another volume of any format, the artifact's own format included (another id), tagged as
+            // volumes are written now.
+            write_header(path, rows, row_bytes[other], 0x55, scale_of(other), static_cast<std::uint16_t>(other + 1),
+                         multiplier_of(other));
+            const q4::NgramTableConfig t = q4::resolve_ngram_volume(path, ple);
+            const std::uint32_t per_block = kBlockBytes / row_bytes[other];
+            const bool fp8 = formats[other] == q4::NgramRowFormat::Fp8E4m3, nvfp4 = formats[other] == q4::NgramRowFormat::Nvfp4;
+            check(t.format == formats[other] && t.row_bytes == row_bytes[other] && t.rows_per_block == per_block &&
+                      t.blocks == (rows + per_block - 1) / per_block && t.file_bytes == 4096 + t.blocks * 4096 &&
+                      t.volume_id[0] == 0x55 &&
+                      t.fp8_scale == (fp8 ? std::optional<std::uint16_t>(kScale) : std::nullopt) &&
+                      t.nvfp4_scale == (nvfp4 ? std::optional<std::uint32_t>(kMultiplier) : std::nullopt),
+                  name + "another volume of format " + std::to_string(other) + " replaces the table");
+            if (!nvfp4) {
+                // As published before the tag: the row size tells the format.
+                write_header(path, rows, row_bytes[other], 0x55, scale_of(other));
+                check(q4::resolve_ngram_volume(path, ple).format == formats[other],
+                      name + "an untagged volume of format " + std::to_string(other) + " is read by its row size");
+            }
+            write_header(path, rows + 1, row_bytes[other], 0x55, kScale, static_cast<std::uint16_t>(other + 1),
+                         multiplier_of(other));
+            check(refused(), name + "another volume of another row count is refused");
+        }
+        write_header(path, rows, 90, 0x55, 0, 4, 0);
+        check(refused(), name + "an NVFP4 volume without a multiplier is refused");
+        write_header(path, rows, 90, 0x55, 0, 4, 0x80000001U);
+        check(refused(), name + "an NVFP4 volume with a negative multiplier is refused");
+        write_header(path, rows, 160, 0x55, kScale, 4, kMultiplier);
+        check(refused(), name + "a tag that disagrees with the row size is refused");
+        write_header(path, rows, 90, 0x55, 0, 9, kMultiplier);
+        check(refused(), name + "an unknown format tag is refused");
+        write_header(path, rows, 160, 0x55);
+        check(refused(), name + "another FP8 volume without a recorded scale is refused");
+        // NVIDIA's published FP8 volume (written before volumes recorded a scale): its id names its scale.
+        write_header(path, rows, 160, 0x55);
+        {
+            constexpr std::uint8_t kNvidia[16] = {0x59, 0xE5, 0xD7, 0x7E, 0x80, 0x2A, 0xC9, 0x5D,
+                                                  0x8F, 0xAF, 0x0A, 0x80, 0x0B, 0x8F, 0x23, 0x01};
+            std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
+            file.seekp(44);
+            file.write(reinterpret_cast<const char*>(kNvidia), 16);
+        }
+        if (formats[own] != q4::NgramRowFormat::Fp8E4m3) {
+            const q4::NgramTableConfig nvidia = q4::resolve_ngram_volume(path, ple);
+            check(nvidia.format == q4::NgramRowFormat::Fp8E4m3 && nvidia.fp8_scale == std::uint16_t{0x3951},
+                  name + "NVIDIA's published FP8 volume brings its known scale");
+        }
+        write_header(path, rows, 160, 0x55, 0xBA83);
+        check(refused(), name + "a negative recorded scale is refused");
+        write_header(path, rows, 160, 0x55, 0x7F80);
+        check(refused(), name + "an infinite recorded scale is refused");
+        write_header(path, rows, 200, 0x55);
+        check(refused(), name + "a row size of no known format is refused");
+    }
+}
+
+// A corrupt header recording rows of 0 bytes, for a head width (150) no block format divides, where
+// IQ4_NL's and NVFP4's row size is 0 too: refused, tagged or not, for another volume and for the artifact's
+// own id, instead of dividing the block by its row size.
+void test_zero_row_bytes(const std::filesystem::path& path) {
+    q4::PleConfig ple;
+    ple.embed_dim             = 2400;
+    ple.ngram.ngram_size      = 3;
+    ple.ngram.heads_per_ngram = 8; // 16 heads of 150
+    ple.table.format          = q4::NgramRowFormat::Fp8E4m3;
+    ple.table.rows            = 100'003;
+    ple.table.row_bytes       = 150;
+    ple.table.volume_id.fill(0xAA);
+    check(ple.head_width() == 150, "the corrupt-header table has heads of 150");
+    for (const std::uint16_t tag : {std::uint16_t{0}, std::uint16_t{2}, std::uint16_t{4}}) {
+        for (const std::uint8_t id : {std::uint8_t{0x55}, std::uint8_t{0xAA}}) {
+            write_header(path, ple.table.rows, 0, id, 0, tag, 0x380B6B3CU);
+            bool refused = false;
+            try {
+                (void)q4::resolve_ngram_volume(path, ple);
+            } catch (const std::runtime_error&) { refused = true; }
+            check(refused, "a header of 0-byte rows (tag " + std::to_string(tag) + ", id " + std::to_string(id) +
+                               ") is refused");
+        }
+    }
+}
+
+} // namespace
+
+int main() {
+    const auto path = std::filesystem::temp_directory_path() / "infernix_ngram_volume_test.ngram";
+    try {
+        const q4::NgramTableConfig table = make_volume(path);
+        q4::NgramVolume volume(path, table);
+        std::mt19937 rng(20261004);
+
+        // Random rows (cold): one read per distinct block.
+        std::vector<std::uint32_t> rows(500);
+        for (auto& r : rows) { r = static_cast<std::uint32_t>(rng() % kRows); }
+        auto before = volume.counters();
+        check(rows_match(rows, read(volume, rows)), "random rows equal the oracle");
+        check(volume.counters().reads - before.reads == distinct_blocks(rows), "one read per distinct block");
+
+        // Duplicates and rows sharing a block, in one call: one read per distinct block.
+        const std::uint32_t base = 1'000'000 / kRowsPerBlock * kRowsPerBlock; // a block's first row
+        std::vector<std::uint32_t> shared{base, base + 1, base + 5, base, base + 1, base + kRowsPerBlock * 3};
+        before = volume.counters();
+        check(rows_match(shared, read(volume, shared)), "duplicates and shared blocks equal the oracle");
+        check(volume.counters().reads - before.reads == 2, "two distinct blocks, two reads");
+
+        // More than 64 distinct blocks: the ring wraps.
+        std::vector<std::uint32_t> many;
+        for (std::uint32_t b = 0; b < 200; ++b) { many.push_back((b * 37 + 11) * kRowsPerBlock + b % kRowsPerBlock); }
+        before = volume.counters();
+        check(rows_match(many, read(volume, many)), "200 distinct blocks equal the oracle");
+        check(volume.counters().reads - before.reads == 200, "200 reads through a 64-block ring");
+
+        // The same rows again: host-cache hits, no reads.
+        before = volume.counters();
+        check(rows_match(many, read(volume, many)), "cached rows equal the oracle");
+        check(volume.counters().reads == before.reads && volume.counters().hits - before.hits == many.size(),
+              "a second call hits the cache");
+        check(volume.cached(many), "cached() reports rows already read");
+        std::vector<std::uint32_t> with_new = many;
+        std::uint32_t unread = 7;
+        const auto seen = [&](std::uint32_t r) {
+            return std::find(rows.begin(), rows.end(), r) != rows.end() ||
+                   std::find(shared.begin(), shared.end(), r) != shared.end() ||
+                   std::find(many.begin(), many.end(), r) != many.end();
+        };
+        while (seen(unread)) { unread += 9973; }
+        with_new.push_back(unread); // never read
+        check(!volume.cached(with_new), "cached() reports a row not yet read");
+        check(!volume.cached(std::vector<std::uint32_t>{static_cast<std::uint32_t>(kRows)}), "cached() rejects a row past the table");
+
+        // Five rows of one 4-way cache set (the set is a hash of the row id; brute-force a collision).
+        const auto set_of = [](std::uint32_t row) { return (row * 2654435761U) >> 14U; };
+        std::vector<std::uint32_t> set_rows{0};
+        for (std::uint32_t r = 1; r < kRows && set_rows.size() < 5; ++r) {
+            if (set_of(r) == set_of(0)) { set_rows.push_back(r); }
+        }
+        check(set_rows.size() == 5, "the test found five rows sharing a 4-way cache set");
+        std::vector<std::uint32_t> pair;
+        for (int rep = 0; rep < 2; ++rep) { pair.insert(pair.end(), set_rows.begin(), set_rows.end()); }
+        check(rows_match(pair, read(volume, pair)), "rows sharing a cache slot return their own bytes");
+        check(rows_match(pair, read(volume, pair)), "and again after evicting each other");
+
+        // Clock eviction: a hot row accessed again retains its reference bit and survives when 3
+        // cold rows enter the same 4-way set (5 rows total would otherwise rotate out row 0 under
+        // strict round-robin).
+        std::vector<std::uint32_t> eight_set{0};
+        for (std::uint32_t r = 1; r < kRows && eight_set.size() < 6; ++r) {
+            if (set_of(r) == set_of(0)) { eight_set.push_back(r); }
+        }
+        check(eight_set.size() == 6, "the test found six rows sharing a 4-way cache set");
+        (void)read(volume, {eight_set[0], eight_set[1], eight_set[2], eight_set[3]});
+        // Re-reference way 0 after inserting 1..3 so Clock clears 1..3's ref bits before evicting 0.
+        (void)read(volume, {eight_set[0]});
+        // Insert a 5th row in the same set: Clock inspects and evicts a non-hot way, sparing eight_set[0].
+        (void)read(volume, {eight_set[4]});
+        check(volume.cached(std::vector<std::uint32_t>{eight_set[0]}),
+              "Clock preserves re-referenced hot row on collision");
+        (void)read(volume, {eight_set[0]});
+        (void)read(volume, {eight_set[5]});
+        check(volume.cached(std::vector<std::uint32_t>{eight_set[0]}),
+              "Clock continues sparing hot row across subsequent cold inserts");
+
+        // A prefill-sized call (thousands of distinct blocks, duplicates and cache-slot collisions):
+        // the multi-threaded route, then every row from the cache.
+        std::vector<std::uint32_t> large(20000);
+        for (auto& r : large) { r = static_cast<std::uint32_t>(rng() % kRows); }
+        for (std::size_t i = 0; i < 2000; ++i) { large[rng() % large.size()] = large[rng() % large.size()]; }
+        const std::uint64_t large_blocks = [&] {
+            std::set<std::uint32_t> missing;
+            for (const auto r : large) {
+                if (!volume.cached(std::vector<std::uint32_t>{r})) { missing.insert(r / kRowsPerBlock); }
+            }
+            return static_cast<std::uint64_t>(missing.size());
+        }();
+        check(large_blocks >= 4000, "the large call has thousands of uncached blocks");
+        before = volume.counters();
+        check(rows_match(large, read(volume, large)), "a prefill-sized call equals the oracle");
+        check(volume.counters().reads - before.reads == large_blocks, "one read per distinct uncached block");
+        check(rows_match(large, read(volume, large)), "the large call's rows again equal the oracle");
+
+        // Resident mode: multi-threaded volume load, small and prefill-sized multi-threaded RAM gather.
+        {
+            q4::NgramVolume resident_vol(path, table, /*resident=*/true);
+            check(resident_vol.resident(), "resident volume reports resident()");
+            check(resident_vol.counters().reads == table.blocks, "resident load counts all blocks");
+            check(rows_match(rows, read(resident_vol, rows)), "resident small call equals the oracle");
+            check(rows_match(large, read(resident_vol, large)), "resident prefill-sized call equals the oracle");
+            check(resident_vol.cached(large), "resident cached() is true for valid rows");
+            bool resident_threw = false;
+            try {
+                (void)read(resident_vol, {static_cast<std::uint32_t>(kRows)});
+            } catch (const std::out_of_range&) { resident_threw = true; }
+            check(resident_threw, "resident small call past the table throws out_of_range");
+            std::vector<std::uint32_t> large_bad = large;
+            large_bad.back()                     = static_cast<std::uint32_t>(kRows);
+            resident_threw                       = false;
+            try {
+                (void)read(resident_vol, large_bad);
+            } catch (const std::out_of_range&) { resident_threw = true; }
+            check(resident_threw, "resident prefill-sized call past the table throws out_of_range");
+        }
+
+        bool threw = false;
+        try {
+            (void)read(volume, {static_cast<std::uint32_t>(kRows)});
+        } catch (const std::out_of_range&) { threw = true; }
+        check(threw, "a row past the table throws out_of_range");
+
+        q4::NgramTableConfig wrong = table;
+        wrong.file_bytes += 4096;
+        threw = false;
+        try {
+            const q4::NgramVolume bad(path, wrong);
+        } catch (const std::runtime_error&) { threw = true; }
+        check(threw, "a volume of the wrong size is refused at open");
+        const auto headers = std::filesystem::temp_directory_path() / "infernix_ngram_resolve_test.ngram";
+        test_resolve(headers); // its own file: the volume above holds `path` without write sharing
+        test_zero_row_bytes(headers);
+        std::error_code removed;
+        std::filesystem::remove(headers, removed);
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "FAIL: %s\n", error.what());
+        ++failures;
+    }
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::printf(failures == 0 ? "ngram volume checks passed\n" : "FAIL: %d checks failed\n", failures);
+    return failures == 0 ? 0 : 1;
+}

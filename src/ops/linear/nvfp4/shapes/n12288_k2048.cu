@@ -1,0 +1,345 @@
+#include "ops/linear/nvfp4/nvfp4_shapes.h"
+#include "ops/gdn_input_proj/nvfp4/nvfp4_gdn_input_plan.h"
+#include "ops/linear/bf16/bf16_mma_common.cuh"
+#include "ops/linear/bf16/bf16_skinny.cuh"
+#include "ops/linear/nvfp4/nvfp4_codec.cuh"
+#include "ops/linear/nvfp4/nvfp4_a4_tma.cuh"
+
+#include <array>
+#include <cstdlib>
+#include "ops/linear/nvfp4/nvfp4_launch.cuh"
+#include "ops/linear/nvfp4/nvfp4_instances.cuh"
+#include "ops/linear/nvfp4/nvfp4_format.h"
+#include "ops/gdn_input_proj/q8/q8_gdn_conv_columns.cuh"
+
+#include <stdexcept>
+
+namespace infernix::ops::detail {
+namespace {
+// Qwen4-35B-A3B GDN input projection [12288, 2048] (A16-only).
+using Geometry = Nvfp4Geometry<12288, 2048>;
+using Gemv =
+    Nvfp4A16GemvSchedule<8, 2, 16, 4, Nvfp4ScaleAccess::StagedRaw, Nvfp4CodeCache::Default, 2>;
+
+Nvfp4Launch select_a16(int tokens) {
+    if (tokens == 1) return nvfp4_linear_a16_gemv<Geometry, Gemv>;
+    if (tokens <= 8) return nvfp4_linear_a16_sliced_k<Geometry, Nvfp4SlicedInstance<8, 4, 2>>;
+    if (tokens <= 16) return nvfp4_linear_a16_sliced_k<Geometry, Nvfp4SlicedInstance<16, 4, 1, 2>>;
+    if (tokens <= 24) return nvfp4_linear_a16_sliced_k<Geometry, Nvfp4SlicedInstance<24, 4, 1, 2>>;
+    if (tokens <= 32) return nvfp4_linear_a16_sliced_k<Geometry, Nvfp4SlicedInstance<32, 4, 1, 2>>;
+    if (tokens <= 48) return nvfp4_linear_a16_mma<Geometry, Nvfp4A16MmaSchedule<32, 64, 128, 16, 16, 1, 3>>;
+    if (tokens <= 64) return nvfp4_linear_a16_mma<Geometry, Nvfp4A16MmaSchedule<64, 64, 128, 32, 16, 2, 1>>;
+    if (tokens <= 96) return nvfp4_linear_a16_mma<Geometry, Nvfp4A16MmaSchedule<64, 96, 128, 64, 16, 1, 2>>;
+    if (tokens <= 192) return nvfp4_linear_a16_mma<Geometry, Nvfp4A16MmaSchedule<128, 64, 64, 64, 16, 2, 2>>;
+    return nvfp4_linear_a16_mma<Geometry, Nvfp4A16MmaSchedule<64, 128, 64, 64, 16, 2, 2>>;
+}
+
+template <bool Rht16 = false, class Output, class Epilogue>
+void launch_decode_routes(const Nvfp4A16Operands& operands, Output output, Epilogue epilogue,
+                          cudaStream_t stream) {
+    if (operands.tokens == 1) {
+        launch_nvfp4_a16_gemv<Nvfp4ScheduleInstance<Gemv, Geometry::kInputRows>, Output,
+                              Epilogue, Nvfp4IdentityRows, Rht16>(
+            operands, output, epilogue, stream);
+        return;
+    }
+    launch_nvfp4_a16_sliced_k_mma<
+        Nvfp4ScheduleInstance<Nvfp4SlicedInstance<8, 4, 2>, Geometry::kInputRows>>(
+        operands, output, epilogue, stream);
+}
+
+template <class Output>
+void launch_routes(const Nvfp4A16Operands& operands, Output output, cudaStream_t stream) {
+    const LinearIdentityEpilogue epilogue{};
+    const int tokens = operands.tokens;
+    if (tokens <= 8) return launch_decode_routes(operands, output, epilogue, stream);
+    if (tokens <= 16) {
+        launch_nvfp4_a16_sliced_k_mma<
+            Nvfp4ScheduleInstance<Nvfp4SlicedInstance<16, 4, 1, 2>, Geometry::kInputRows>>(
+            operands, output, epilogue, stream);
+        return;
+    }
+    if (tokens <= 24) {
+        launch_nvfp4_a16_sliced_k_mma<
+            Nvfp4ScheduleInstance<Nvfp4SlicedInstance<24, 4, 1, 2>, Geometry::kInputRows>>(
+            operands, output, epilogue, stream);
+        return;
+    }
+    if (tokens <= 32) {
+        launch_nvfp4_a16_sliced_k_mma<
+            Nvfp4ScheduleInstance<Nvfp4SlicedInstance<32, 4, 1, 2>, Geometry::kInputRows>>(
+            operands, output, epilogue, stream);
+        return;
+    }
+    if (tokens <= 48) {
+        launch_nvfp4_a16_mma<Nvfp4ScheduleInstance<
+            Nvfp4A16MmaSchedule<32, 64, 128, 16, 16, 1, 3>, Geometry::kInputRows>>(
+            operands, output, epilogue, stream);
+        return;
+    }
+    if (tokens <= 64) {
+        launch_nvfp4_a16_mma<Nvfp4ScheduleInstance<
+            Nvfp4A16MmaSchedule<64, 64, 128, 32, 16, 2, 1>, Geometry::kInputRows>>(
+            operands, output, epilogue, stream);
+        return;
+    }
+    if (tokens <= 96) {
+        launch_nvfp4_a16_mma<Nvfp4ScheduleInstance<
+            Nvfp4A16MmaSchedule<64, 96, 128, 64, 16, 1, 2>, Geometry::kInputRows>>(
+            operands, output, epilogue, stream);
+        return;
+    }
+    if (tokens <= 192) {
+        launch_nvfp4_a16_mma<Nvfp4ScheduleInstance<
+            Nvfp4A16MmaSchedule<128, 64, 64, 64, 16, 2, 2>, Geometry::kInputRows>>(
+            operands, output, epilogue, stream);
+        return;
+    }
+    launch_nvfp4_a16_mma<Nvfp4ScheduleInstance<
+        Nvfp4A16MmaSchedule<64, 128, 64, 64, 16, 2, 2>, Geometry::kInputRows>>(
+        operands, output, epilogue, stream);
+}
+
+// Flat verification needs both x and RHT16(x). Put independent controls and rotation
+// CTAs in one grid before the large projection. No inter-CTA publication or extra scratch.
+using Bf = __nv_bfloat16;
+
+__device__ __forceinline__ void rotate_group(const Bf* x, Bf* rotated, int group) {
+    uint4 lo = load_vec<uint4>(x + group * 16);
+    uint4 hi = load_vec<uint4>(x + group * 16 + 8);
+    rht16_bf16_packed(lo, hi);
+    store_vec(rotated + group * 16, lo);
+    store_vec(rotated + group * 16 + 8, hi);
+}
+
+// Same K chunks, FMA order and descending xor butterfly as bf16_general_small.
+template <int T>
+__global__ __launch_bounds__(64, 4) void gdn_control_rotate_skinny(
+    const Bf* x, const Bf* __restrict__ control, Bf* __restrict__ ab, Bf* __restrict__ rotated) {
+    const int tid = threadIdx.x, lane = tid & 31, block = blockIdx.x;
+    if (block >= 32) {
+        pdl::enter();
+        rotate_group(pdl::after_wait_restrict(x), rotated, (block - 32) * 64 + tid);
+        return;
+    }
+    const int row = block * 2 + (tid >> 5);
+    uint4 w[8][1];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        w[i][0] = __ldcs(reinterpret_cast<const uint4*>(control + row * 2048) + lane + 32 * i);
+    }
+    pdl::enter();
+    // The producer can still be writing x when the grid starts. With __ldg,
+    // ptxas 13.3 moves constant loads above this branch's ACQBULK at T=4..8
+    // even through after_wait_restrict(). Only weights may be prefetched.
+    float acc[1][T]{};
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        skinny_accumulate<T, 1, /*CoherentX=*/true>(x, 2048, lane + 32 * i, w[i], acc);
+    }
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        float v = acc[0][t];
+#pragma unroll
+        for (int step = 16; step; step >>= 1) { v += __shfl_xor_sync(0xffffffffu, v, step); }
+        if (lane == 0) { ab[t * 64 + row] = __float2bfloat16_rn(v); }
+    }
+}
+
+// T=9..16 uses the BF16 MMA route, never the skinny dot. Each of the eight
+// control warps owns one full m16n8 fragment for all 128 k16 steps, just as
+// in the 32x32 general kernel. Three stages, zero fill only the last token tile.
+__global__ __launch_bounds__(32, 4) void gdn_control_rotate_mma(
+    const Bf* x, const Bf* __restrict__ control, Bf* __restrict__ ab, Bf* __restrict__ rotated, int tokens) {
+    using Tile = Bf16A16MmaSchedule<16, 8, 128, 16, 8, 3, 4, Cache::cg, Cache::cg,
+                                   Bf16MmaFragmentPipeline::PingPong, Bf16MmaRaster::TokenFast>;
+    constexpr int BK = Tile::kBlockK, stages = Tile::kStages, tiles = 2048 / BK;
+    __shared__ __align__(16) Bf buf[stages][24 * BK];
+    const int block = blockIdx.x, lane = threadIdx.x;
+    pdl::enter();
+    const Bf* src = pdl::after_wait_restrict(x);
+    if (block >= 8) {
+        rotate_group(src, rotated, (block - 8) * 32 + lane);
+        return;
+    }
+    const int m = (block >> 1) * 16, t = (block & 1) * 8;
+    const auto stage = [&](int slot, int tile) {
+        const int col = (lane & 15) * 8;
+#pragma unroll
+        for (int r = lane >> 4; r < 24; r += 2) {
+            auto* dst = buf[slot] + r * BK + bf16_mma_shared_col<Tile>(r, col);
+            const int k = tile * BK + col;
+            if (r < 16) {
+                cp_async<16, Cache::cg>(dst, control + (m + r) * 2048 + k);
+            } else {
+                const int token = t + r - 16;
+                cp_async_zfill<16, Cache::cg>(dst, src + (token < tokens ? token * 2048 + k : 0),
+                                               token < tokens ? 16 : 0);
+            }
+        }
+        cp_commit();
+    };
+#pragma unroll
+    for (int i = 0; i < stages; ++i) { stage(i, i); }
+    float acc[1][1][4]{};
+#pragma unroll 1
+    for (int i = 0; i < tiles; ++i) {
+        const int slot = i % stages;
+        if (i + stages <= tiles) { cp_wait<stages - 1>(); } else { cp_wait<0>(); }
+        __syncwarp();
+        bf16_mma_compute_stage<Tile>(buf[slot], buf[slot] + 16 * BK, acc, 0, lane);
+        __syncwarp();
+        if (i + stages < tiles) { stage(slot, i + stages); }
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int row = m + (lane >> 2) + (j >> 1) * 8;
+        const int token = t + (lane & 3) * 2 + (j & 1);
+        if (token < tokens) { ab[token * 64 + row] = __float2bfloat16_rn(acc[0][0][j]); }
+    }
+}
+
+void launch_a16(const Tensor& x, const Weight& w, Tensor& y, cudaStream_t stream) {
+    select_a16(x.ne[1])(x, w, y, stream);
+}
+
+bool uses_a4(std::int32_t, std::int32_t) { return false; }
+} // namespace
+
+const Nvfp4LinearShape kNvfp4N12288K2048{
+    12288,
+    2048,
+    launch_a16,
+    nullptr,
+    uses_a4,
+    launch_nvfp4_a4_pair_r64,
+    52,
+    nvfp4_linear_a16_gemv_rht16<Geometry, Gemv>};
+
+void launch_gdn_rht16_control(const Tensor& x, const Weight& parent, const Weight& control,
+                              Tensor& qkv, Tensor& z, Tensor& ab, Tensor& rotated, cudaStream_t stream) {
+    const auto* src = static_cast<const Bf*>(x.data);
+    const auto* w = static_cast<const Bf*>(control.qdata);
+    auto* out = static_cast<Bf*>(ab.data);
+    auto* rot = static_cast<Bf*>(rotated.data);
+    const int t = x.ne[1];
+    // Exactly 128 groups per token. Rotation starts after the control CTAs.
+    if (t <= 8) {
+        constexpr auto table = std::array{gdn_control_rotate_skinny<2>, gdn_control_rotate_skinny<3>,
+            gdn_control_rotate_skinny<4>, gdn_control_rotate_skinny<5>, gdn_control_rotate_skinny<6>,
+            gdn_control_rotate_skinny<7>, gdn_control_rotate_skinny<8>};
+        CUDA_CHECK(pdl::launch_consumer({dim3(32 + t * 2), dim3(64), 0, stream}, table[t - 2], src, w, out, rot));
+    } else {
+        CUDA_CHECK(pdl::launch_consumer({dim3(8 + t * 4), dim3(32), 0, stream},
+                                        gdn_control_rotate_mma, src, w, out, rot, t));
+    }
+    const LinearBf16SegmentedOutput<8192, 4096> output{
+        {static_cast<Bf*>(qkv.data), static_cast<Bf*>(z.data)}};
+    launch_routes(nvfp4_a16_operands(rotated, parent), output, stream);
+}
+
+void launch_nvfp4_n12288_k2048_split(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z,
+                                     cudaStream_t stream, LinearPolicy policy, LinearRoutes routes,
+                                     WorkspaceArena* workspace) {
+    const LinearBf16SegmentedOutput<8192, 4096> output{
+        {static_cast<__nv_bfloat16*>(qkv.data), static_cast<__nv_bfloat16*>(z.data)}};
+    if ((allows_a4_residual(policy) || has_route(routes, LinearRoutes::Nvfp4A4Pair)) &&
+        x.ne[1] >= 52 && workspace != nullptr) {
+        auto scope = workspace->scope();
+        static const bool single_term_prefill = [] {
+            const char* env = std::getenv("INFERNIX_PREFILL_NVFP4_A4_TERMS");
+            return env != nullptr && env[0] == '1' && env[1] == '\0';
+        }();
+        if (single_term_prefill && x.ne[1] >= 256) {
+            const auto scratch = allocate_nvfp4_a4_workspace(*workspace, x.ne[1], weight.k, 1, true);
+            launch_nvfp4_a4_quantize(x, weight, scratch, Nvfp4ScaleLayout::Tiled128, stream);
+            const auto operands =
+                nvfp4_a4_operands(weight, scratch, x.ne[1], Nvfp4ScaleLayout::Tiled128);
+            using TmaSchedSingle128 = Nvfp4ScheduleInstance<
+                Nvfp4A4TmaMmaSchedule<128, 4, 1, kNvfp4A4TmaWeightCodeL2_128B, 1, 128>,
+                Geometry::kInputRows>;
+            launch_nvfp4_a4_tma_mma<TmaSchedSingle128>(operands, output, LinearIdentityEpilogue{}, stream,
+                                                       Nvfp4IdentityRows{},
+                                                       pdl::Dependency::Programmatic);
+            return;
+        }
+        const auto scratch =
+            allocate_nvfp4_a4_workspace(*workspace, x.ne[1], weight.k, kNvfp4A4ResidualTerms, true);
+        launch_nvfp4_a4_quantize(x, weight, scratch, Nvfp4ScaleLayout::Tiled128, stream);
+        const auto operands =
+            nvfp4_a4_operands(weight, scratch, x.ne[1], Nvfp4ScaleLayout::Tiled128);
+        if (x.ne[1] <= 128) {
+            using TmaSched64 = Nvfp4ScheduleInstance<
+                Nvfp4A4TmaMmaSchedule<128, 3, 1, kNvfp4A4TmaWeightCodeL2_128B,
+                                      kNvfp4A4ResidualTerms, 64>,
+                Geometry::kInputRows>;
+            launch_nvfp4_a4_tma_mma<TmaSched64>(operands, output, LinearIdentityEpilogue{}, stream,
+                                                Nvfp4IdentityRows{},
+                                                pdl::Dependency::Programmatic);
+        } else {
+            using TmaSched128 = Nvfp4ScheduleInstance<
+                Nvfp4A4TmaMmaSchedule<128, 3, 1, kNvfp4A4TmaWeightCodeL2_128B,
+                                      kNvfp4A4ResidualTerms, 128>,
+                Geometry::kInputRows>;
+            launch_nvfp4_a4_tma_mma<TmaSched128>(operands, output, LinearIdentityEpilogue{}, stream,
+                                                 Nvfp4IdentityRows{},
+                                                 pdl::Dependency::Programmatic);
+        }
+        return;
+    }
+    if (weight.layout == QuantLayout::BlockScaleK16M128x4Rht16) {
+        if (x.ne[1] == 1) {
+            launch_decode_routes<true>(nvfp4_a16_operands(x, weight), output,
+                                       LinearIdentityEpilogue{}, stream);
+            return;
+        }
+        if (workspace == nullptr)
+            throw std::invalid_argument("nvfp4 RHT-16 A16 split linear requires caller workspace");
+        auto scope   = workspace->scope();
+        Tensor x_rot = workspace->alloc(DType::BF16, {weight.k, x.ne[1]});
+        launch_nvfp4_rht16_bf16(x, static_cast<__nv_bfloat16*>(x_rot.data), stream);
+        launch_routes(nvfp4_a16_operands(x_rot, weight), output, stream);
+        return;
+    }
+    launch_routes(nvfp4_a16_operands(x, weight), output, stream);
+}
+
+void launch_nvfp4_n12288_k2048_conv_snapshot(const Tensor& x, const Weight& weight,
+                                             const Tensor& conv_weight, Tensor& conv_states,
+                                             const Tensor& initial_state_slots,
+                                             const Tensor& snapshot_base_slots, Tensor& query,
+                                             Tensor& key, Tensor& value, Tensor& z,
+                                             cudaStream_t stream, WorkspaceArena* workspace) {
+    if (x.ne[1] < 1 || x.ne[1] > 8) {
+        throw std::invalid_argument(
+            "NVFP4 [12288,2048] fused GDN convolution covers 1..8 sequences");
+    }
+    const GdnConvSnapshotColumnsOutputT<2048, 2048, 4096, 4096> output{
+        static_cast<const __nv_bfloat16*>(conv_weight.data),
+        static_cast<__nv_bfloat16*>(conv_states.data),
+        static_cast<const std::int32_t*>(initial_state_slots.data),
+        static_cast<const std::int32_t*>(snapshot_base_slots.data),
+        static_cast<__nv_bfloat16*>(query.data),
+        static_cast<__nv_bfloat16*>(key.data),
+        static_cast<__nv_bfloat16*>(value.data),
+        static_cast<__nv_bfloat16*>(z.data),
+    };
+    const GdnConvSnapshotPrefetchedRowEpilogue epilogue{};
+    if (weight.layout == QuantLayout::BlockScaleK16M128x4Rht16) {
+        if (x.ne[1] == 1) {
+            launch_decode_routes<true>(nvfp4_a16_operands(x, weight), output, epilogue, stream);
+            return;
+        }
+        if (workspace == nullptr) {
+            throw std::invalid_argument(
+                "nvfp4 RHT-16 fused GDN snapshot (B>1) requires caller workspace");
+        }
+        auto scope   = workspace->scope();
+        Tensor x_rot = workspace->alloc(DType::BF16, {weight.k, x.ne[1]});
+        launch_nvfp4_rht16_bf16(x, static_cast<__nv_bfloat16*>(x_rot.data), stream);
+        launch_decode_routes(nvfp4_a16_operands(x_rot, weight), output, epilogue, stream);
+        return;
+    }
+    launch_decode_routes(nvfp4_a16_operands(x, weight), output, epilogue, stream);
+}
+} // namespace infernix::ops::detail

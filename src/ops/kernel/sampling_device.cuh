@@ -1,0 +1,696 @@
+#pragma once
+
+// Shared implementation primitives for include/infernix/ops/sampling.h and
+// include/infernix/ops/speculative_round.h. The ordering key is exact for finite BF16
+// logits (including numeric-zero ties); candidate storage is bounded by the
+// semantic top-20 cap and all global staging is supplied by the caller.
+
+#include "ops/common/math.h"
+#include "ops/common/sampling_workspace.h"
+#include "ops/common/score_id_order.cuh"
+#include "infernix/ops/sampling.h"
+
+#include <cub/block/block_merge_sort.cuh>
+#include <cub/warp/warp_merge_sort.cuh>
+
+#include <cuda_bf16.h>
+#include <climits>
+#include <cstdint>
+#include <math_constants.h>
+
+namespace infernix::ops {
+
+using SamplingPartialSort =
+    cub::BlockMergeSort<unsigned long long, kSamplerBlock, kSamplerItemsPerThread>;
+using SamplingGroupSort =
+    cub::BlockMergeSort<unsigned long long, kSamplerGroupBlock, kSamplerGroupItemsPerThread>;
+inline constexpr int kSamplingTileWarps              = kSamplerBlock / 32;
+inline constexpr int kSamplingTileIndexBits          = 9;
+inline constexpr unsigned int kSamplingTileIndexMask = (1u << kSamplingTileIndexBits) - 1u;
+static_assert(kSamplerPartialTileItems == (1 << kSamplingTileIndexBits));
+
+using SamplingTileWarpSort     = cub::WarpMergeSort<unsigned long long, kSamplerItemsPerThread>;
+using SamplingBf16TileWarpSort = cub::WarpMergeSort<unsigned int, kSamplerItemsPerThread>;
+
+struct SamplingTileTopKStorage {
+    typename SamplingTileWarpSort::TempStorage warp[kSamplingTileWarps];
+    unsigned long long candidates[kSamplingTileWarps * kSamplerCandidateCap];
+};
+
+struct SamplingBf16TileTopKStorage {
+    typename SamplingBf16TileWarpSort::TempStorage warp[kSamplingTileWarps];
+    unsigned int candidates[kSamplingTileWarps * kSamplerCandidateCap];
+};
+
+union SamplingPartialTopKStorage {
+    SamplingTileTopKStorage fp32;
+    SamplingBf16TileTopKStorage bf16;
+};
+
+struct SamplingKeyGreater {
+    __device__ __forceinline__ bool operator()(unsigned long long a, unsigned long long b) const {
+        return a > b;
+    }
+};
+
+struct SamplingUintGreater {
+    __device__ __forceinline__ bool operator()(unsigned int a, unsigned int b) const {
+        return a > b;
+    }
+};
+
+__device__ inline unsigned long long sampling_block_max_key(unsigned long long key,
+                                                            unsigned long long* warp_keys) {
+    constexpr unsigned int kMask = 0xffffffffu;
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const unsigned long long other = __shfl_down_sync(kMask, key, offset);
+        if (other > key) { key = other; }
+    }
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    if (lane == 0) { warp_keys[warp] = key; }
+    __syncthreads();
+    key = (warp == 0 && lane < (blockDim.x >> 5)) ? warp_keys[lane] : 0ull;
+    if (warp == 0) {
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const unsigned long long other = __shfl_down_sync(kMask, key, offset);
+            if (other > key) { key = other; }
+        }
+    }
+    return key;
+}
+
+__device__ __forceinline__ unsigned long long sampling_splitmix64(unsigned long long x) {
+    x += 0x9E3779B97F4A7C15ull;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+    return x ^ (x >> 31);
+}
+
+// Uniform float in [0,1) from (seed, position, purpose, sub). Pure function of
+// its inputs so it is safe under CUDA-graph replay (no mutable RNG state).
+__device__ __forceinline__ float sampling_uniform(unsigned long long seed, int position,
+                                                  int purpose, unsigned int sub) {
+    unsigned long long key = seed;
+    key                    = sampling_splitmix64(
+        key ^ (static_cast<unsigned long long>(static_cast<unsigned int>(position)) *
+               0xD1B54A32D192ED03ull));
+    key = sampling_splitmix64(
+        key ^ (static_cast<unsigned long long>(static_cast<unsigned int>(purpose)) << 21) ^
+        (static_cast<unsigned long long>(sub) * 0x2545F4914F6CDD1Dull));
+    const unsigned int bits = static_cast<unsigned int>(key >> 40); // 24 bits
+    return static_cast<float>(bits) * (1.0f / 16777216.0f);
+}
+
+// Candidate ordering: higher value wins, ties broken by lower vocab index.
+__device__ __forceinline__ bool sampling_better(float v, int i, float bv, int bi) {
+    return v > bv || (v == bv && i < bi);
+}
+
+// True when (v,i) ranks strictly below pivot (pv,pi) in the ordering above.
+__device__ __forceinline__ bool sampling_worse_than(float v, int i, float pv, int pi) {
+    return pv > v || (pv == v && pi < i);
+}
+
+__device__ __forceinline__ unsigned long long sampling_sort_key(float v, int idx) {
+    return score_id_order_key(v, idx);
+}
+
+__device__ __forceinline__ unsigned int sampling_bf16_tile_sort_key(__nv_bfloat16 v,
+                                                                    int tile_index) {
+    unsigned int bits = __bfloat16_as_ushort(v);
+    if ((bits & 0x7fffu) == 0u) { bits = 0u; }
+    const unsigned int ordered = (bits & 0x8000u) ? ((~bits) & 0xffffu) : (bits ^ 0x8000u);
+    return (ordered << kSamplingTileIndexBits) |
+           (kSamplingTileIndexMask - static_cast<unsigned int>(tile_index));
+}
+
+__device__ __forceinline__ unsigned long long sampling_expand_bf16_tile_sort_key(unsigned int key,
+                                                                                 int tile_start) {
+    if (key == 0u) { return 0ull; }
+    const unsigned int ordered = key >> kSamplingTileIndexBits;
+    const unsigned int bits    = (ordered & 0x8000u) ? (ordered ^ 0x8000u) : ((~ordered) & 0xffffu);
+    const int token            = tile_start + static_cast<int>(kSamplingTileIndexMask) -
+                      static_cast<int>(key & kSamplingTileIndexMask);
+    return sampling_sort_key(__uint_as_float(bits << 16), token);
+}
+
+__device__ __forceinline__ float sampling_key_float(unsigned long long key) {
+    return score_from_order_key(key);
+}
+
+__device__ __forceinline__ int sampling_key_index(unsigned long long key) {
+    return id_from_order_key(key);
+}
+
+__device__ __forceinline__ int sampling_candidate_cap(const SamplingConfig& cfg,
+                                                      std::int32_t vocab) {
+    // top_k is clamped to the pipeline cap: top_k <= 0 (no explicit limit) or a
+    // top_k larger than the cap both select the full kSamplerCandidateCap set.
+    int cap = kSamplerCandidateCap;
+    if (cfg.top_k > 0 && cfg.top_k < cap) { cap = cfg.top_k; }
+    if (vocab < cap) { cap = vocab; }
+    return cap;
+}
+
+__device__ __forceinline__ int sampling_partial_offset(const SamplingWorkspace& workspace, int col,
+                                                       int partial, int j) {
+    return ((col * workspace.partial_stride + partial) * kSamplerCandidateCap) + j;
+}
+
+__device__ inline void sampling_store_tile_topk(unsigned long long (&keys)[kSamplerItemsPerThread],
+                                                int cap, SamplingWorkspace workspace, int col,
+                                                int partial, SamplingTileTopKStorage& storage) {
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    SamplingTileWarpSort(storage.warp[warp]).Sort(keys, SamplingKeyGreater{});
+#pragma unroll
+    for (int item = 0; item < kSamplerItemsPerThread; ++item) {
+        const int rank = lane * kSamplerItemsPerThread + item;
+        if (rank < kSamplerCandidateCap) {
+            storage.candidates[warp * kSamplerCandidateCap + rank] = keys[item];
+        }
+    }
+    __syncthreads();
+
+    if (warp != 0) { return; }
+    if (lane < kSamplingTileWarps) {
+        constexpr unsigned int kMergeMask = (1u << kSamplingTileWarps) - 1u;
+        int position                      = 0;
+        for (int rank = 0; rank < cap; ++rank) {
+            const unsigned long long key =
+                storage.candidates[lane * kSamplerCandidateCap + position];
+            const unsigned int high     = static_cast<unsigned int>(key >> 32);
+            const unsigned int max_high = __reduce_max_sync(kMergeMask, high);
+            const unsigned int low      = high == max_high ? static_cast<unsigned int>(key) : 0u;
+            const unsigned int max_low  = __reduce_max_sync(kMergeMask, low);
+            const unsigned int winners =
+                __ballot_sync(kMergeMask, high == max_high && low == max_low);
+            const int source = __ffs(static_cast<int>(winners)) - 1;
+            if (lane == 0) {
+                const int off = sampling_partial_offset(workspace, col, partial, rank);
+                workspace.partial_keys[off] =
+                    (static_cast<unsigned long long>(max_high) << 32) | max_low;
+            }
+            if (lane == source) { ++position; }
+        }
+    }
+}
+
+__device__ inline void sampling_store_bf16_tile_topk(unsigned int (&keys)[kSamplerItemsPerThread],
+                                                     int cap, int tile_start,
+                                                     SamplingWorkspace workspace, int col,
+                                                     int partial,
+                                                     SamplingBf16TileTopKStorage& storage) {
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    SamplingBf16TileWarpSort(storage.warp[warp]).Sort(keys, SamplingUintGreater{});
+#pragma unroll
+    for (int item = 0; item < kSamplerItemsPerThread; ++item) {
+        const int rank = lane * kSamplerItemsPerThread + item;
+        if (rank < kSamplerCandidateCap) {
+            storage.candidates[warp * kSamplerCandidateCap + rank] = keys[item];
+        }
+    }
+    __syncthreads();
+
+    if (warp != 0) { return; }
+    if (lane < kSamplingTileWarps) {
+        constexpr unsigned int kMergeMask = (1u << kSamplingTileWarps) - 1u;
+        int position                      = 0;
+        for (int rank = 0; rank < cap; ++rank) {
+            const unsigned int key     = storage.candidates[lane * kSamplerCandidateCap + position];
+            const unsigned int best    = __reduce_max_sync(kMergeMask, key);
+            const unsigned int winners = __ballot_sync(kMergeMask, key == best);
+            const int source           = __ffs(static_cast<int>(winners)) - 1;
+            if (lane == 0) {
+                const int off = sampling_partial_offset(workspace, col, partial, rank);
+                workspace.partial_keys[off] = sampling_expand_bf16_tile_sort_key(best, tile_start);
+            }
+            if (lane == source) { ++position; }
+        }
+    }
+}
+
+__device__ __forceinline__ int sampling_dist_offset(int col, int j) {
+    return col * kSamplerCandidateCap + j;
+}
+
+// Applies presence/frequency penalties to a raw logit. `overlay`/`overlay_len`
+// carry a round-local count overlay: tokens already committed earlier in the
+// current speculative round but not yet flushed to the global `token_counts`. For speculative
+// verify column `col` the overlay is exactly drafts[0..col-1] (statically known,
+// since column `col` is only consumed when every earlier draft was accepted), so
+// the penalty at each column sees the same prefix a per-token sampler would.
+// Non-speculative callers pass no overlay. The scan is bounded by k and
+// only runs when penalties are active, so it is free on the no-penalty path.
+__device__ __forceinline__ bool sampling_token_forbidden(int v, const SamplingConfig& c,
+                                                         const std::int32_t* overlay = nullptr,
+                                                         int overlay_len             = 0) {
+    if (c.forbidden_token < 0 || v != c.forbidden_token) { return false; }
+    if (c.forbidden_until_token >= 0) {
+        for (int j = 0; j < overlay_len; ++j) {
+            if (overlay[j] == c.forbidden_until_token) { return false; }
+        }
+    }
+    return true;
+}
+
+__device__ __forceinline__ bool sampling_adjusts(const SamplingConfig& c) {
+    return c.presence_penalty != 0.0f || c.frequency_penalty != 0.0f || c.reasoning_close >= 0 ||
+           c.forbidden_token >= 0 ||
+           (c.dry != nullptr && (c.dry_multi_column != 0 || c.dry[0] > 0));
+}
+
+__device__ __forceinline__ bool sampling_token_masked(int v, const SamplingConfig& c,
+                                                      const std::int32_t* overlay = nullptr,
+                                                      int overlay_len             = 0) {
+    if (c.mask.words && !(c.mask.words[overlay_len * c.mask.stride + (v >> 5)] & (1u << (v & 31)))) {
+        return true;
+    }
+    if (sampling_token_forbidden(v, c, overlay, overlay_len)) { return true; }
+    if (c.reasoning_close >= 0 &&
+        (v == c.reasoning_ends[0] || v == c.reasoning_ends[1] || v == c.reasoning_withheld)) {
+        bool closed = false;
+        for (int j = 0; j < overlay_len; ++j) { closed = closed || overlay[j] == c.reasoning_close; }
+        if (!closed) { return true; }
+    }
+    return false;
+}
+
+__device__ __forceinline__ float sampling_adjusted_logit(float raw, int v, const SamplingConfig& c,
+                                                         const std::int32_t* overlay = nullptr,
+                                                         int overlay_len             = 0,
+                                                         int dry_column              = -1) {
+    if (sampling_token_masked(v, c, overlay, overlay_len)) { return -CUDART_INF_F; }
+    float x = raw;
+    if (c.presence_penalty != 0.0f || c.frequency_penalty != 0.0f) {
+        int cnt = c.token_counts != nullptr ? c.token_counts[v] : 0;
+        for (int j = 0; j < overlay_len; ++j) {
+            if (overlay[j] == v) { ++cnt; }
+        }
+        if (cnt > 0) { x -= c.presence_penalty; }
+        if (c.frequency_penalty != 0.0f) { x -= c.frequency_penalty * static_cast<float>(cnt); }
+    }
+    // DRY: [count][tokens][amounts] per column in one device buffer; the listed tokens are the
+    // continuations of a repeated n-gram (the host's dry_penalties). When dry_multi_column != 0,
+    // c.dry starts with per-column offsets indexed by verification column (`dry_column`, or
+    // `overlay_len` for linear verification callers).
+    if (c.dry != nullptr) {
+        const int col_idx = dry_column >= 0 ? dry_column : overlay_len;
+        const std::int32_t* dry_col =
+            c.dry_multi_column != 0 ? (c.dry + c.dry[col_idx]) : c.dry;
+        const int count            = dry_col[0];
+        const std::int32_t* tokens = dry_col + 1;
+        const float* amounts       = reinterpret_cast<const float*>(dry_col + 1 + count);
+        for (int i = 0; i < count; ++i) {
+            if (tokens[i] == v) {
+                x -= amounts[i];
+                break;
+            }
+        }
+    }
+    return x;
+}
+
+__device__ __forceinline__ void sampling_insert_candidate(float* vals, int* idxs, int cap, float v,
+                                                          int idx) {
+    if (cap <= 0 || !sampling_better(v, idx, vals[cap - 1], idxs[cap - 1])) { return; }
+    int pos = cap - 1;
+    while (pos > 0 && sampling_better(v, idx, vals[pos - 1], idxs[pos - 1])) {
+        vals[pos] = vals[pos - 1];
+        idxs[pos] = idxs[pos - 1];
+        --pos;
+    }
+    vals[pos] = v;
+    idxs[pos] = idx;
+}
+
+__device__ inline void sampling_sort_tile_desc(float* vals, int* idxs) {
+    const int tid = threadIdx.x;
+    for (int size = 2; size <= kSamplerTileItems; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            const int other = tid ^ stride;
+            __syncthreads();
+            if (other > tid) {
+                const float ov        = vals[other];
+                const int oi          = idxs[other];
+                const bool descending = ((tid & size) == 0);
+                const bool swap       = descending ? sampling_better(ov, oi, vals[tid], idxs[tid])
+                                                   : sampling_better(vals[tid], idxs[tid], ov, oi);
+                if (swap) {
+                    const float tv = vals[tid];
+                    const int ti   = idxs[tid];
+                    vals[tid]      = ov;
+                    idxs[tid]      = oi;
+                    vals[other]    = tv;
+                    idxs[other]    = ti;
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+// A row without a finite selection (sampling.h): the model's execution failed (the caller provides
+// nonempty masks). It is reported through cfg.nonfinite for the caller to fail the request, and
+// token 0, an id every consumer of the round can index, takes the selection's place.
+__device__ __forceinline__ int sampling_report_nonfinite(const SamplingConfig& cfg) {
+    if (cfg.nonfinite != nullptr) { *cfg.nonfinite = 1; }
+    return 0;
+}
+
+__device__ inline void sampling_normalize_support(const SamplingConfig& cfg, float* cand_val,
+                                                  int* cand_idx, float* prob, int* n_support,
+                                                  int n, bool report_nonfinite = true) {
+    const int tid = threadIdx.x;
+    if (tid == 0) {
+        while (n > 0 && !isfinite(cand_val[n - 1])) { --n; }
+        if (n == 0 || !isfinite(cand_val[0])) {
+            // No finite support: a one-token support at token 0 keeps every pick in range.
+            cand_idx[0] = report_nonfinite ? sampling_report_nonfinite(cfg) : 0;
+            prob[0]     = 1.0f;
+            *n_support  = 1;
+        } else {
+            const float inv_temp = 1.0f / cfg.temperature;
+            const float m        = cand_val[0] * inv_temp;
+            float sum            = 0.0f;
+            for (int j = 0; j < n; ++j) {
+                const float e = __expf(cand_val[j] * inv_temp - m);
+                prob[j]       = e;
+                sum += e;
+            }
+            const float e0           = prob[0];
+            const float min_p_thresh = (cfg.min_p > 0.0f) ? cfg.min_p * e0 : -1.0f;
+            const bool top_p_active  = (cfg.top_p < 1.0f);
+            const float top_p_target = cfg.top_p * sum;
+            float cum                = 0.0f;
+            int support              = 0;
+            for (int j = 0; j < n; ++j) {
+                if (min_p_thresh >= 0.0f && prob[j] < min_p_thresh) { break; }
+                cum += prob[j];
+                support = j + 1;
+                if (top_p_active && cum >= top_p_target) { break; }
+            }
+            if (support < 1) { support = 1; }
+            float ssum = 0.0f;
+            for (int j = 0; j < support; ++j) { ssum += prob[j]; }
+            const float inv = 1.0f / ssum;
+            for (int j = 0; j < support; ++j) { prob[j] *= inv; }
+            *n_support = support;
+        }
+    }
+    __syncthreads();
+}
+
+// A logit as FP32 (exact for both storage types; FP32 logits are the lossless route's).
+__device__ __forceinline__ float sampling_logit(__nv_bfloat16 value) { return __bfloat162float(value); }
+__device__ __forceinline__ float sampling_logit(float value) { return value; }
+
+// All threads of the block must call. Small-column exact truncated support
+// builder used by unit tests and any <=256-token column. It sorts one shared
+// tile and then applies the same top-p/min-p renormalization as the large path.
+template <class Logit>
+__device__ inline void
+sampling_build_truncated_small(const Logit* logits, std::int64_t base, std::int32_t vocab,
+                               const SamplingConfig& cfg, float* tile_val, int* tile_idx,
+                               float* cand_val, int* cand_idx, float* prob, int* n_support,
+                               const std::int32_t* overlay = nullptr, int overlay_len = 0) {
+    const int tid = threadIdx.x;
+    const int cap = sampling_candidate_cap(cfg, vocab);
+    if (tid < kSamplerTileItems) {
+        if (tid < vocab) {
+            const float x = sampling_adjusted_logit(sampling_logit(logits[base + tid]), tid, cfg,
+                                                    overlay, overlay_len);
+            tile_val[tid] = x;
+            tile_idx[tid] = tid;
+        } else {
+            tile_val[tid] = -CUDART_INF_F;
+            tile_idx[tid] = INT_MAX;
+        }
+    }
+    __syncthreads();
+    sampling_sort_tile_desc(tile_val, tile_idx);
+    if (tid < cap) {
+        cand_val[tid] = tile_val[tid];
+        cand_idx[tid] = tile_idx[tid];
+    }
+    __syncthreads();
+    sampling_normalize_support(cfg, cand_val, cand_idx, prob, n_support, cap);
+}
+
+// Single-block fallback for large columns when the finite multi-block workspace
+// route cannot represent the launch. It still reads each vocab entry once and
+// keeps a bounded per-thread top-20, so it avoids a top_k*vocab global reread.
+template <class Logit>
+__device__ inline void sampling_build_truncated_block_fast(
+    const Logit* logits, std::int64_t base, std::int32_t vocab, const SamplingConfig& cfg,
+    float* merge_val, int* merge_idx, float* cand_val, int* cand_idx, float* prob, int* n_support,
+    const std::int32_t* overlay = nullptr, int overlay_len = 0) {
+    const int tid = threadIdx.x;
+    const int cap = sampling_candidate_cap(cfg, vocab); // always <= kSamplerFastCandidates
+
+    float* local_val = merge_val + tid * kSamplerFastCandidates;
+    int* local_idx   = merge_idx + tid * kSamplerFastCandidates;
+#pragma unroll
+    for (int j = 0; j < kSamplerFastCandidates; ++j) {
+        local_val[j] = -CUDART_INF_F;
+        local_idx[j] = INT_MAX;
+    }
+
+    const int fast_cap = cap;
+    for (int v = tid; v < vocab; v += blockDim.x) {
+        const float x = sampling_adjusted_logit(sampling_logit(logits[base + v]), v, cfg, overlay,
+                                                overlay_len);
+        sampling_insert_candidate(local_val, local_idx, fast_cap, x, v);
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        for (int j = 0; j < cap; ++j) {
+            cand_val[j] = -CUDART_INF_F;
+            cand_idx[j] = INT_MAX;
+        }
+        const int merge_n = blockDim.x * kSamplerFastCandidates;
+        for (int p = 0; p < merge_n; ++p) {
+            const int idx = merge_idx[p];
+            if (idx == INT_MAX) { continue; }
+            sampling_insert_candidate(cand_val, cand_idx, fast_cap, merge_val[p], idx);
+        }
+    }
+    __syncthreads();
+    sampling_normalize_support(cfg, cand_val, cand_idx, prob, n_support, fast_cap);
+}
+
+// Gumbel-max (SamplingConfig::gumbel_max): a support entry's score log p + g, g = -log(-log u) with u
+// from (seed, the produced token's position, kSamplePurposeGumbel, token) moved into (0, 1). Fixed
+// intrinsics, so every kernel scores an entry the same.
+__device__ __forceinline__ float sampling_gumbel_score(float p, unsigned long long seed, int position,
+                                                       int token) {
+    const float u = sampling_uniform(seed, position, kSamplePurposeGumbel, static_cast<unsigned int>(token)) +
+                    (1.0f / 33554432.0f);
+    return __fadd_rn(__logf(p), -__logf(-__logf(u)));
+}
+
+// thread-local: the Gumbel-max token over support entries 0..n-1 (idx_at(j), prob_at(j)); ties to
+// the lower entry (the higher-probability one).
+template <class IdxAt, class ProbAt>
+__device__ inline int sampling_gumbel_pick(IdxAt idx_at, ProbAt prob_at, int n, unsigned long long seed,
+                                           int position) {
+    int best       = idx_at(0);
+    float best_val = -CUDART_INF_F;
+    for (int j = 0; j < n; ++j) {
+        const int token = idx_at(j);
+        const float s   = sampling_gumbel_score(prob_at(j), seed, position, token);
+        if (s > best_val) {
+            best_val = s;
+            best     = token;
+        }
+    }
+    return best;
+}
+
+// warp-wide: lane j < n holds support entry j; every lane returns the same token as
+// sampling_gumbel_pick over those entries.
+__device__ inline int sampling_gumbel_pick_warp(int token, float p, int n, unsigned long long seed, int position) {
+    const int lane = threadIdx.x & 31;
+    float best_val = lane < n ? sampling_gumbel_score(p, seed, position, token) : -CUDART_INF_F;
+    int best_lane  = lane < n ? lane : 32;
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const float v = __shfl_xor_sync(0xffffffffU, best_val, offset);
+        const int l   = __shfl_xor_sync(0xffffffffU, best_lane, offset);
+        if (v > best_val || (v == best_val && l < best_lane)) {
+            best_val  = v;
+            best_lane = l;
+        }
+    }
+    return __shfl_sync(0xffffffffU, token, best_lane < 32 ? best_lane : 0);
+}
+
+// The produced token's position for a draw at logical_position under `purpose` (sample()'s keys:
+// prefill passes the produced position, decode the input token's).
+__device__ __forceinline__ int sampling_produced_position(int logical_position, int purpose) {
+    return purpose == kSamplePurposePrefill ? logical_position : logical_position + 1;
+}
+
+__device__ __forceinline__ bool sampling_full(const SamplingConfig& c) {
+    return c.full_vocabulary && c.temperature > 0.0f;
+}
+
+__device__ __forceinline__ float sampling_full_noise(unsigned long long seed, int position, int token) {
+    unsigned long long key = sampling_splitmix64(
+        seed ^ (static_cast<unsigned long long>(static_cast<unsigned int>(position)) * 0xD1B54A32D192ED03ull));
+    key = sampling_splitmix64(key ^ (static_cast<unsigned long long>(kSamplePurposeGumbel) << 21) ^
+                              (static_cast<unsigned long long>(static_cast<unsigned int>(token)) *
+                               0x2545F4914F6CDD1Dull));
+    const float w = fminf((static_cast<float>(static_cast<unsigned int>(key >> 32)) + 0.5f) * 0x1p-32f,
+                          0x1.fffffep-1f);
+    const float e = -log1pf(-w);
+    return -__logf(e);
+}
+
+__device__ __forceinline__ float sampling_full_score(float adjusted, const SamplingConfig& c, int position,
+                                                     int token) {
+    return __fadd_rn(__fdiv_rn(adjusted, c.temperature), sampling_full_noise(c.seed, position, token));
+}
+
+// thread-0 helper: inverse-CDF pick over a normalized `prob[0..n-1]` support,
+// optionally excluding `exclude` (a rejected draft token) and renormalizing over
+// the remainder. `u` is a uniform in [0,1). Returns the chosen vocab id.
+__device__ __forceinline__ int sampling_pick_from_support(const int* cand_idx, const float* prob,
+                                                          int n, int exclude, float u) {
+    float mass = 0.0f;
+    for (int j = 0; j < n; ++j) {
+        if (cand_idx[j] == exclude) { continue; }
+        mass += prob[j];
+    }
+    if (mass <= 0.0f) {
+        // Degenerate: support is only the excluded token. Return it (caller only
+        // reaches this when accept probability was ~1, i.e. it will not happen).
+        return cand_idx[0];
+    }
+    const float goal = u * mass;
+    float acc        = 0.0f;
+    int picked       = -1;
+    for (int j = 0; j < n; ++j) {
+        if (cand_idx[j] == exclude) { continue; }
+        acc += prob[j];
+        picked = cand_idx[j];
+        if (goal < acc) { return picked; }
+    }
+    return picked;
+}
+
+__device__ inline unsigned long long sampling_compact_max_key(unsigned long long key,
+                                                                unsigned long long* warp_keys) {
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const unsigned long long other = __shfl_xor_sync(0xffffffffu, key, offset);
+        if (other > key) { key = other; }
+    }
+    if (lane == 0) { warp_keys[warp] = key; }
+    __syncthreads();
+    const unsigned long long a = warp_keys[0];
+    const unsigned long long b = warp_keys[1];
+    return a > b ? a : b;
+}
+
+__device__ inline void sampling_sort_keys64_desc(unsigned long long* keys) {
+    const int tid = static_cast<int>(threadIdx.x);
+    for (int size = 2; size <= 64; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            const int other = tid ^ stride;
+            __syncthreads();
+            if (other > tid) {
+                const unsigned long long ov = keys[other];
+                const unsigned long long tv = keys[tid];
+                const bool descending       = ((tid & size) == 0);
+                const bool swap             = descending ? (ov > tv) : (tv > ov);
+                if (swap) {
+                    keys[tid]   = ov;
+                    keys[other] = tv;
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+// 64-thread CTA helper: separates genuine non-finite logits (`nonfinite`) from masked/banned
+// candidates whose raw logit >= best_legal (`compact_masked_top`), which means omitted tokens
+// outside the unmasked margin-8 compact window could belong inside the masked distribution.
+// Uses 2 slots of scratch (`warp_keys[2]`). Returns true iff `compact_masked_top` was triggered
+// without any non-finite logit.
+__device__ inline bool sampling_compact_check_masked_and_nonfinite(
+    const SamplingConfig& cfg, std::int32_t n, bool valid, float raw, bool masked, int id,
+    float best_legal, unsigned long long* warp_keys) {
+    const int tid                   = static_cast<int>(threadIdx.x);
+    const unsigned long long nf_key = (valid && !isfinite(raw)) ? 1ull : 0ull;
+    const unsigned long long any_nf = sampling_compact_max_key(nf_key, warp_keys);
+    __syncthreads();
+    const bool has_nonfinite = (n <= 0) || (any_nf != 0ull);
+    if (cfg.compact_masked_top == nullptr) {
+        if (tid == 0 && has_nonfinite) { (void)sampling_report_nonfinite(cfg); }
+        return false;
+    }
+    const unsigned long long banned_key =
+        (valid && isfinite(raw) && masked) ? sampling_sort_key(raw, id) : 0ull;
+    const unsigned long long max_banned_key = sampling_compact_max_key(banned_key, warp_keys);
+    __syncthreads();
+    const bool masked_top =
+        !has_nonfinite && (max_banned_key != 0ull) &&
+        (!isfinite(best_legal) || sampling_key_float(max_banned_key) >= best_legal);
+    if (tid == 0) {
+        if (has_nonfinite) {
+            (void)sampling_report_nonfinite(cfg);
+        } else if (masked_top) {
+            *cfg.compact_masked_top = 1;
+        }
+    }
+    return masked_top;
+}
+
+// 64-thread CTA helper: loads n <= 64 compact candidates, applies adjusted logits + overlay,
+// sorts descending via score_id_order_key, and normalizes top-k / min-p / top-p support.
+__device__ inline void sampling_compact_build_support(
+    const std::int32_t* compact_ids, const float* compact_logits, std::int32_t n,
+    std::int32_t token_domain, const SamplingConfig& cfg, unsigned long long* sort_keys,
+    float* cand_val, int* cand_idx, float* prob, int* n_support,
+    const std::int32_t* overlay = nullptr, int overlay_len = 0, int dry_column = -1) {
+    const int tid          = static_cast<int>(threadIdx.x);
+    bool valid             = false;
+    bool masked            = false;
+    int id                 = -1;
+    float raw              = 0.0f;
+    unsigned long long key = 0ull;
+    if (tid < n) {
+        id = compact_ids[tid];
+        if (id >= 0 && id < token_domain) {
+            valid         = true;
+            raw           = compact_logits[tid];
+            masked        = sampling_token_masked(id, cfg, overlay, overlay_len);
+            const float x = masked ? -CUDART_INF_F
+                                   : sampling_adjusted_logit(raw, id, cfg, overlay, overlay_len, dry_column);
+            key           = sampling_sort_key(x, id);
+        }
+    }
+    sort_keys[tid] = key;
+    sampling_sort_keys64_desc(sort_keys);
+    const int k_cap = min(sampling_candidate_cap(cfg, token_domain), n);
+    if (tid < k_cap) {
+        const unsigned long long k = sort_keys[tid];
+        cand_val[tid]              = sampling_key_float(k);
+        cand_idx[tid]              = sampling_key_index(k);
+    }
+    __syncthreads();
+    const float best_legal = (k_cap > 0) ? cand_val[0] : -CUDART_INF_F;
+    const bool masked_top  = sampling_compact_check_masked_and_nonfinite(
+        cfg, n, valid, raw, masked, id, best_legal, sort_keys);
+    sampling_normalize_support(cfg, cand_val, cand_idx, prob, n_support, k_cap, !masked_top);
+}
+
+} // namespace infernix::ops

@@ -1,0 +1,505 @@
+// Fast-path selection (models/qwen3_5/program/planning/fast_paths.h): where each fast path's kernels
+// run, which configurations the registry qualifies it for, how a configuration is described, and the
+// routes --a8-activations gives it.
+// The selection itself (select_fast_paths) needs a loaded model; the engine real tests and startup
+// logs cover it.
+
+#include "models/qwen3_5/program/planning/fast_paths.h"
+
+#include <iostream>
+#include <string>
+
+namespace {
+
+using infernix::FastPath;
+using infernix::KvCacheStorage;
+using infernix::models::qwen3_5::ActivationClass;
+using infernix::models::qwen3_5::FastPathConfiguration;
+
+int check(bool condition, const std::string& message) {
+    if (condition) { return 0; }
+    std::cerr << "FAIL: " << message << '\n';
+    return 1;
+}
+
+} // namespace
+
+int main() {
+    namespace q = infernix::models::qwen3_5;
+    int failures = 0;
+    const infernix::EngineOptions options;
+
+    // decode-split64: INT8 KV with 24 query heads only.
+    const FastPathConfiguration int8_24{24, ActivationClass::A4, KvCacheStorage::Int8Group64};
+    failures += check(q::fast_path_applies(FastPath::DecodeSplit64, int8_24, options),
+                      "decode-split64 must apply to 24 heads with INT8 KV");
+    failures += check(!q::fast_path_applies(FastPath::DecodeSplit64,
+                                            {16, ActivationClass::A4, KvCacheStorage::Int8Group64}, options),
+                      "decode-split64 must not apply to 16 heads");
+    for (const auto kv : {KvCacheStorage::BFloat16, KvCacheStorage::Fp8E4M3Row256, KvCacheStorage::Nvfp4Group16,
+                          KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2, KvCacheStorage::Q4KeyVq2Value}) {
+        failures += check(!q::fast_path_applies(FastPath::DecodeSplit64, {24, ActivationClass::A4, kv}, options),
+                          "decode-split64 must apply to INT8 KV only");
+    }
+
+    // prompt-pv8: the KV formats whose prompt kernel has an 8-bit P*V form.
+    for (const auto kv : {KvCacheStorage::Int8Group64, KvCacheStorage::Nvfp4Group16,
+                          KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2, KvCacheStorage::Q4KeyVq2Value}) {
+        failures += check(q::fast_path_applies(FastPath::PromptPv8, {24, ActivationClass::A4, kv}, options),
+                          "prompt-pv8 must apply where an 8-bit P*V form exists");
+    }
+    for (const auto kv : {KvCacheStorage::BFloat16, KvCacheStorage::Fp8E4M3Row256}) {
+        failures += check(!q::fast_path_applies(FastPath::PromptPv8, {24, ActivationClass::A4, kv}, options),
+                          "prompt-pv8 must not apply to BF16 or FP8 KV");
+    }
+    infernix::EngineOptions original = options;
+    original.original_int8_prefill_kernel = true;
+    failures += check(!q::fast_path_applies(FastPath::PromptPv8, int8_24, original),
+                      "prompt-pv8 needs the fast INT8 prompt kernel");
+    original                                = options;
+    original.original_nvfp4_prefill_kernel  = true;
+    failures += check(!q::fast_path_applies(FastPath::PromptPv8,
+                                            {24, ActivationClass::A4, KvCacheStorage::Nvfp4Group16}, original),
+                      "prompt-pv8 needs the fast NVFP4 prompt kernel");
+
+    // The request-coupling paths apply on every artifact (every one has the exact route's invariant
+    // counterpart; speculation and cache resume only where those run). adaptive-mtp and
+    // idle-wide-prefill couple requests too, but no exact route runs their behaviour (below).
+    infernix::EngineOptions serving       = options;
+    serving.speculative.backend           = infernix::SpeculativeBackend::Mtp;
+    serving.context_cache.enabled         = true;
+    for (const FastPath path : {FastPath::BatchedDecode, FastPath::SingleColumnDecode, FastPath::BatchSplitAttention,
+                                FastPath::Preemption, FastPath::AdaptiveSpeculation, FastPath::FreeCacheResume}) {
+        failures += check(q::fast_path_applies(path, int8_24, serving),
+                          std::string(infernix::fast_path_name(path)) + " must apply on every artifact");
+    }
+    // Low-precision batched decode needs an artifact whose activations go below 16 bits.
+    for (const FastPath path : {FastPath::BatchedA8Decode, FastPath::BatchedA8SubsetDecode, FastPath::BatchedA4Decode,
+                                FastPath::BatchedA4ResidualDecode, FastPath::BatchedA8ResidualDecode}) {
+        failures += check(!q::fast_path_applies(path,
+                                                {24, ActivationClass::A16, KvCacheStorage::Int8Group64},
+                                                options),
+                          std::string(infernix::fast_path_name(path)) +
+                              " must not apply at 16-bit activations");
+        failures += check(q::fast_path_applies(path, int8_24, options),
+                          std::string(infernix::fast_path_name(path)) +
+                              " must apply at 4-bit activations");
+    }
+    for (const FastPath path : {FastPath::BatchedA4Decode, FastPath::BatchedA4ResidualDecode}) {
+        failures += check(!q::fast_path_applies(
+                              path, {24, ActivationClass::A8, KvCacheStorage::Int8Group64}, options),
+                          std::string(infernix::fast_path_name(path)) +
+                              " must not apply at 8-bit activations");
+    }
+    infernix::EngineOptions plain = options;
+    plain.speculative             = {};
+    plain.context_cache.enabled   = false;
+    failures += check(!q::fast_path_applies(FastPath::AdaptiveSpeculation, int8_24, plain),
+                      "adaptive-speculation must not apply without speculation");
+    failures += check(!q::fast_path_applies(FastPath::FreeCacheResume, int8_24, plain),
+                      "free-cache-resume must not apply without the prefix cache");
+    infernix::EngineOptions coupled         = plain;
+    coupled.speculative.backend             = infernix::SpeculativeBackend::Mtp;
+    coupled.context_cache.enabled           = true;
+    failures += check(q::fast_path_applies(FastPath::AdaptiveSpeculation, int8_24, coupled),
+                      "adaptive-speculation must apply with speculation");
+    failures += check(q::fast_path_applies(FastPath::FreeCacheResume, int8_24, coupled),
+                      "free-cache-resume must apply with the prefix cache");
+    failures += check(!q::couples_requests(FastPath::PromptPv8) &&
+                          !q::couples_requests(FastPath::DecodeSplit64),
+                      "prompt-pv8 and decode-split64 do not couple requests");
+    // single-column-decode: a step's route depends on whether another request shares its round.
+    failures += check(q::couples_requests(FastPath::SingleColumnDecode),
+                      "single-column-decode couples requests");
+    failures += check(infernix::parse_fast_path("single-column-decode") == FastPath::SingleColumnDecode,
+                      "single-column-decode is parsed by name");
+    // batched-a8-subset-decode: a round's route depends on its width, which other requests share.
+    failures += check(q::couples_requests(FastPath::BatchedA8SubsetDecode),
+                      "batched-a8-subset-decode couples requests");
+    failures += check(infernix::parse_fast_path("batched-a8-subset-decode") == FastPath::BatchedA8SubsetDecode,
+                      "batched-a8-subset-decode is parsed by name");
+
+    // The request-coupling paths and both residual routes are qualified on every KV format
+    // (4-bit activations); the one-term 4- and 8-bit paths failed the decode gate (the 8-bit one is
+    // registered anyway).
+    for (const auto kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64,
+                          KvCacheStorage::Fp8E4M3Row256, KvCacheStorage::Nvfp4Group16,
+                          KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Q4KeyVq2Value,
+                          KvCacheStorage::Vq2}) {
+        for (const FastPath path :
+             {FastPath::BatchedDecode, FastPath::BatchedA4ResidualDecode,
+              FastPath::BatchedA8ResidualDecode, FastPath::BatchSplitAttention,
+              FastPath::AdaptiveSpeculation, FastPath::FreeCacheResume, FastPath::Preemption}) {
+            failures += check(q::fast_path_qualified(path, {24, ActivationClass::A4, kv}),
+                              std::string(infernix::fast_path_name(path)) + " is qualified");
+        }
+        for (const FastPath path : {FastPath::BatchedA4Decode, FastPath::BatchedA8SubsetDecode}) {
+            failures += check(!q::fast_path_qualified(path, {24, ActivationClass::A4, kv}),
+                              std::string(infernix::fast_path_name(path)) + " is not qualified");
+        }
+        // batched-a8-decode by the owner's decision (2026-10-24), although it failed its decode gate.
+        failures += check(q::fast_path_qualified(FastPath::BatchedA8Decode, {24, ActivationClass::A4, kv}),
+                          "batched-a8-decode is registered");
+    }
+    failures += check(!q::fast_path_qualified(FastPath::BatchedDecode,
+                                              {16, ActivationClass::A4, KvCacheStorage::Int8Group64}),
+                      "batched-decode is not qualified for an unmeasured head count");
+    // The groupwise 27B and the 35B-A3B: the three coupling paths each timed faster passed on every format
+    // (2026-10-22); batched-decode and batch-split-attention, mixed or slower in their timing, are not listed.
+    for (const auto kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64,
+                          KvCacheStorage::Fp8E4M3Row256, KvCacheStorage::Nvfp4Group16,
+                          KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Q4KeyVq2Value,
+                          KvCacheStorage::Vq2}) {
+        for (const q::FastPathConfiguration config :
+             {q::FastPathConfiguration{24, ActivationClass::A16, kv, true}, q::FastPathConfiguration{16, ActivationClass::A16, kv}}) {
+            for (const FastPath path : {FastPath::AdaptiveSpeculation, FastPath::FreeCacheResume, FastPath::Preemption}) {
+                failures += check(q::fast_path_qualified(path, config),
+                                  std::string(infernix::fast_path_name(path)) + " is qualified for " + q::describe(config));
+            }
+            for (const FastPath path : {FastPath::BatchedDecode, FastPath::BatchSplitAttention}) {
+                failures += check(!q::fast_path_qualified(path, config),
+                                  std::string(infernix::fast_path_name(path)) + " is not qualified for " + q::describe(config));
+            }
+        }
+        // single-column-decode: the groupwise 27B only (the 35B-A3B was 1 % slower at four requests).
+        failures += check(q::fast_path_qualified(FastPath::SingleColumnDecode, {24, ActivationClass::A16, kv, true}) &&
+                              !q::fast_path_qualified(FastPath::SingleColumnDecode, {16, ActivationClass::A16, kv}) &&
+                              !q::fast_path_qualified(FastPath::SingleColumnDecode, {24, ActivationClass::A4, kv}),
+                          "single-column-decode is qualified for the groupwise 27B only");
+    }
+
+    // Request invariance needs no coupling path.
+    q::FastPathSelection selection{.configuration = int8_24, .paths = {}};
+    failures += check(selection.request_invariant(), "no coupling path selected is invariant");
+    selection.paths = {FastPath::PromptPv8, FastPath::DecodeSplit64};
+    failures += check(selection.request_invariant(), "prompt-pv8 and decode-split64 keep invariance");
+    selection.paths.push_back(FastPath::Preemption);
+    failures += check(!selection.request_invariant() && !selection.invariant(FastPath::Preemption) &&
+                          selection.invariant(FastPath::BatchedDecode),
+                      "a coupling path gives up its own part of invariance only");
+
+    // Qualification is per configuration: the measured one, not its neighbours.
+    failures += check(q::fast_path_qualified(FastPath::DecodeSplit64, int8_24),
+                      "decode-split64 is qualified for 24 heads, 4-bit activations, INT8 KV");
+    for (const auto activations : {ActivationClass::A8, ActivationClass::A16}) {
+        failures += check(!q::fast_path_qualified(FastPath::DecodeSplit64,
+                                                  {24, activations, KvCacheStorage::Int8Group64}),
+                          "decode-split64 is not qualified at higher activation precision");
+    }
+    for (const auto kv : {KvCacheStorage::Int8Group64, KvCacheStorage::Nvfp4Group16,
+                          KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2, KvCacheStorage::Q4KeyVq2Value}) {
+        failures += check(q::fast_path_qualified(FastPath::PromptPv8, {24, ActivationClass::A4, kv}),
+                          "prompt-pv8 is qualified for 24 heads and 4-bit activations on these KV formats");
+        failures += check(!q::fast_path_qualified(FastPath::PromptPv8, {24, ActivationClass::A16, kv}),
+                          "prompt-pv8 is not qualified at 16-bit activations");
+    }
+    failures += check(q::describe(int8_24) == "24 heads, 4-bit activations, int8 KV",
+                      "configuration description changed");
+
+    failures += check(q::fast_path_applies(FastPath::IdleWidePrefill, int8_24, options),
+                      "idle-wide-prefill applies on every artifact");
+    for (const KvCacheStorage kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64,
+                                    KvCacheStorage::Fp8E4M3Row256, KvCacheStorage::Nvfp4Group16,
+                                    KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
+                                    KvCacheStorage::Q4KeyVq2Value}) {
+        failures += check(q::fast_path_qualified(FastPath::IdleWidePrefill, {24, ActivationClass::A4, kv}),
+                          "idle-wide-prefill is qualified where it passed its gate");
+        failures += check(q::fast_path_qualified(FastPath::GdnF16Accumulate, {24, ActivationClass::A4, kv}),
+                          "gdn-f16-accumulate is qualified where it passed its gate");
+    }
+    failures += check(q::fast_path_applies(FastPath::GdnF16Accumulate, int8_24, options) &&
+                          !q::couples_requests(FastPath::GdnF16Accumulate),
+                      "gdn-f16-accumulate applies everywhere and keeps a request invariant");
+    failures += check(q::fast_path_applies(FastPath::Fp16GdnState, int8_24, options) &&
+                          !q::couples_requests(FastPath::Fp16GdnState) &&
+                          q::fast_path_qualified(FastPath::Fp16GdnState, int8_24) &&
+                          !q::fast_path_qualified(FastPath::Fp16GdnState,
+                                                  {24, ActivationClass::A4, KvCacheStorage::BFloat16}),
+                      "fp16-gdn-state applies everywhere, keeps a request invariant and is qualified where it "
+                      "was measured faster (the 27Bs with INT8 KV)");
+    failures += check(!q::fast_path_qualified(FastPath::IdleWidePrefill,
+                                              {24, ActivationClass::A16, KvCacheStorage::Int8Group64}),
+                      "idle-wide-prefill is not qualified at 16-bit activations");
+    // expert-a4-residual (either term count) acts on offloaded W4A16 experts (Qwen3.5-122B-A10B: 32 heads, 8-bit
+    // FP8 activations) only, and it couples a column to its call. Two terms are registered there on every KV
+    // format (measured faster, 2026-10-28); three terms stay a candidate.
+    for (const KvCacheStorage kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64,
+                                    KvCacheStorage::Fp8E4M3Row256, KvCacheStorage::Nvfp4Group16,
+                                    KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
+                                    KvCacheStorage::Q4KeyVq2Value}) {
+        const q::FastPathConfiguration offloaded{32, ActivationClass::A8, kv, false, true};
+        for (const FastPath path : {FastPath::ExpertA4Residual, FastPath::ExpertA4Residual3}) {
+            failures += check(q::fast_path_applies(path, offloaded, options),
+                              "expert-a4-residual applies to the 122B's offloaded experts");
+        }
+        failures += check(q::fast_path_qualified(FastPath::ExpertA4Residual, offloaded) &&
+                              !q::fast_path_qualified(FastPath::ExpertA4Residual3, offloaded),
+                          "two-term expert-a4-residual is registered on the 122B, three terms are not");
+    }
+    failures += check(!q::fast_path_applies(FastPath::ExpertA4Residual, int8_24, options) &&
+                          !q::fast_path_applies(FastPath::ExpertA4Residual3, int8_24, options),
+                      "expert-a4-residual needs offloaded experts");
+    failures += check(q::couples_requests(FastPath::ExpertA4Residual) && q::couples_requests(FastPath::ExpertA4Residual3),
+                      "expert-a4-residual couples a column to its expert's column count in the call");
+    auto mtp                 = options;
+    mtp.speculative.backend  = infernix::SpeculativeBackend::Mtp;
+    failures += check(!q::fast_path_applies(FastPath::AdaptiveMtp, int8_24, mtp),
+                      "adaptive-mtp must not apply to a fixed --draft-tokens N");
+    mtp.speculative.draft_tokens_auto = true;
+    failures += check(q::fast_path_applies(FastPath::AdaptiveMtp, int8_24, mtp),
+                      "adaptive-mtp applies to --draft-tokens auto");
+    failures += check(!q::fast_path_applies(FastPath::AdaptiveMtp, int8_24, options),
+                      "adaptive-mtp needs the MTP backend");
+    // Where adaptive-mtp does not run, auto drafts the configuration's fastest fixed length.
+    using infernix::SpeculativeBackend;
+    failures += check(q::auto_fixed_draft_tokens(int8_24, SpeculativeBackend::Mtp) == 5 &&
+                          q::auto_fixed_draft_tokens({24, ActivationClass::A4, KvCacheStorage::Vq2},
+                                                     SpeculativeBackend::Mtp) == 5,
+                      "auto drafts five on the NVFP4 27B");
+    failures += check(q::auto_fixed_draft_tokens({24, ActivationClass::A16, KvCacheStorage::Int8Group64, true},
+                                                 SpeculativeBackend::Mtp) == 3 &&
+                          q::auto_fixed_draft_tokens({16, ActivationClass::A16, KvCacheStorage::Int8Group64},
+                                                     SpeculativeBackend::Mtp) == 3,
+                      "auto drafts three on the groupwise 27B and the 35B-A3B");
+    // adaptive-dflash: --draft-tokens auto's DFlash and DFlash2 policy; where it does not run, auto
+    // verifies the block drafter's fastest fixed length, and a block round proposes the
+    // configuration's block.
+    auto block                          = options;
+    block.speculative.backend           = SpeculativeBackend::DFlash2;
+    failures += check(!q::fast_path_applies(FastPath::AdaptiveDFlash, int8_24, block),
+                      "adaptive-dflash must not apply to a fixed --draft-tokens N");
+    block.speculative.draft_tokens_auto = true;
+    failures += check(q::fast_path_applies(FastPath::AdaptiveDFlash, int8_24, block),
+                      "adaptive-dflash applies to DFlash2 --draft-tokens auto");
+    block.speculative.backend = SpeculativeBackend::DFlash;
+    failures += check(q::fast_path_applies(FastPath::AdaptiveDFlash, int8_24, block),
+                      "adaptive-dflash applies to DFlash --draft-tokens auto");
+    failures += check(!q::fast_path_applies(FastPath::AdaptiveDFlash, int8_24, mtp),
+                      "adaptive-dflash needs a block drafter");
+    failures += check(q::auto_fixed_draft_tokens(int8_24, SpeculativeBackend::DFlash2) == 7 &&
+                          q::auto_fixed_draft_tokens({24, ActivationClass::A16, KvCacheStorage::Int8Group64, true},
+                                                     SpeculativeBackend::DFlash2) == 7 &&
+                          q::auto_fixed_draft_tokens({16, ActivationClass::A16, KvCacheStorage::Int8Group64},
+                                                     SpeculativeBackend::DFlash) == 3,
+                      "auto verifies the block drafter's fastest fixed length where adaptive-dflash does not run");
+    // Offloaded experts (the 122B-A10B) price a verified draft by its expert misses, keyed on the
+    // offload, not on its 32 query heads.
+    {
+        const q::FastPathConfiguration offloaded{32, ActivationClass::A16, KvCacheStorage::BFloat16, false, true};
+        const q::FastPathConfiguration resident32{32, ActivationClass::A16, KvCacheStorage::BFloat16};
+        failures += check(q::auto_fixed_draft_tokens(offloaded, SpeculativeBackend::DFlash2) == 1 &&
+                              q::auto_fixed_draft_tokens(resident32, SpeculativeBackend::DFlash2) == 3,
+                          "offloaded experts draft one under a forced fixed length");
+        failures += check(q::auto_fixed_draft_tokens(offloaded, SpeculativeBackend::Mtp) == 2 &&
+                              !q::auto_drafts_nothing(true, SpeculativeBackend::Mtp) &&
+                              q::auto_drafts_nothing(true, SpeculativeBackend::DFlash2) &&
+                              !q::auto_drafts_nothing(false, SpeculativeBackend::DFlash2),
+                          "offloaded experts' auto drafts two gated MTP drafts and no DFlash2 draft");
+        failures += check(q::dflash_width_costs(offloaded, SpeculativeBackend::DFlash2).per_draft == 0.72 &&
+                              q::dflash_width_costs(resident32, SpeculativeBackend::DFlash2).per_draft == 0.15,
+                          "offloaded experts price a draft column at 0.72 of a plain round");
+    }
+    // --spec auto takes the bundled drafter measured fastest: with offloaded experts MTP (DFlash2's auto
+    // decodes plain there), else DFlash2 (the Qwen3.8-27Bs), then MTP (the 35B-A3B beside DFlash, the
+    // Qwen3.6-27Bs alone), then DFlash; none without a drafter worth binding.
+    {
+        const q::BundledDrafters all{.mtp = true, .dflash = true, .dflash2 = true};
+        const q::BundledDrafters qwen3_8_27b{.mtp = true, .dflash2 = true};
+        const q::BundledDrafters qwen3_6_35b{.mtp = true, .dflash = true};
+        failures += check(q::auto_speculative_backend(true, qwen3_8_27b) == SpeculativeBackend::Mtp &&
+                              q::auto_speculative_backend(true, all) == SpeculativeBackend::Mtp &&
+                              q::auto_speculative_backend(true, {.dflash2 = true}) == SpeculativeBackend::None &&
+                              q::auto_speculative_backend(true, {}) == SpeculativeBackend::None,
+                          "--spec auto with offloaded experts did not take MTP alone");
+        failures += check(q::auto_speculative_backend(false, qwen3_8_27b) == SpeculativeBackend::DFlash2 &&
+                              q::auto_speculative_backend(false, all) == SpeculativeBackend::DFlash2 &&
+                              q::auto_speculative_backend(false, qwen3_6_35b) == SpeculativeBackend::Mtp &&
+                              q::auto_speculative_backend(false, {.mtp = true}) == SpeculativeBackend::Mtp &&
+                              q::auto_speculative_backend(false, {.dflash = true}) == SpeculativeBackend::DFlash &&
+                              q::auto_speculative_backend(false, {}) == SpeculativeBackend::None,
+                          "--spec auto did not rank resident drafters DFlash2, MTP, DFlash");
+    }
+    failures += check(q::dflash_auto_ceiling(int8_24, SpeculativeBackend::DFlash2) == 15 &&
+                          q::dflash_auto_ceiling({16, ActivationClass::A16, KvCacheStorage::Int8Group64},
+                                                 SpeculativeBackend::DFlash) == 7,
+                      "a block round proposes the configuration's block");
+    failures += check(q::dflash_batch_drafts(int8_24, SpeculativeBackend::DFlash2) == 7 &&
+                          q::dflash_batch_drafts({16, ActivationClass::A16, KvCacheStorage::Int8Group64},
+                                                 SpeculativeBackend::DFlash) == 0,
+                      "the NVFP4 27B's batched rounds run plain at 7 drafts");
+    // --ngram-draft-tokens auto: copies beside the NVFP4 27B's adaptive DFlash2 rounds only; the
+    // 35B-A3B's were not faster, and nothing else was measured.
+    failures += check(q::auto_ngram_settings(int8_24, SpeculativeBackend::DFlash2, true).window != 0 &&
+                          q::auto_ngram_settings(int8_24, SpeculativeBackend::DFlash2, false).window == 0 &&
+                          q::auto_ngram_settings(int8_24, SpeculativeBackend::Mtp, true).window == 0 &&
+                          q::auto_ngram_settings({16, ActivationClass::A16, KvCacheStorage::Int8Group64},
+                                                 SpeculativeBackend::DFlash, true)
+                                  .window == 0,
+                      "the automatic n-gram window is the NVFP4 27B's beside adaptive DFlash2");
+
+    // The groupwise 27B takes prompt-pv8 by composition (model-quality.md 6.1): the NVFP4 27B's
+    // kernels, shapes and clear gain, on the same KV formats.
+    for (const auto kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
+                          KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
+                          KvCacheStorage::Q4KeyVq2Value}) {
+        failures += check(q::fast_path_qualified(FastPath::PromptPv8, {24, ActivationClass::A16, kv, true}) ==
+                              q::fast_path_qualified(FastPath::PromptPv8, {24, ActivationClass::A4, kv}),
+                          "the groupwise 27B takes prompt-pv8 where the NVFP4 27B has it");
+    }
+
+    // The groupwise 27B's and the 35B-A3B's own evidence: idle-wide-prefill on every KV format, the
+    // 27B's GDN path everywhere and decode-split64 on INT8; the 35B's prompt-pv8 on each format it was
+    // timed on and no gdn-f16-accumulate (its gain was within spread). adaptive-mtp: the NVFP4 27B and
+    // the 35B on every format.
+    for (const auto kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
+                          KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
+                          KvCacheStorage::Q4KeyVq2Value}) {
+        failures += check(q::fast_path_qualified(FastPath::IdleWidePrefill, {24, ActivationClass::A16, kv, true}) &&
+                              q::fast_path_qualified(FastPath::GdnF16Accumulate, {24, ActivationClass::A16, kv, true}) &&
+                              q::fast_path_qualified(FastPath::IdleWidePrefill, {16, ActivationClass::A16, kv}) &&
+                              !q::fast_path_qualified(FastPath::GdnF16Accumulate, {16, ActivationClass::A16, kv}),
+                          "the groupwise 27B and 35B prefill paths");
+        failures += check(q::fast_path_qualified(FastPath::PromptPv8, {16, ActivationClass::A16, kv}) ==
+                              q::fast_path_qualified(FastPath::PromptPv8, {24, ActivationClass::A4, kv}),
+                          "the 35B's prompt-pv8 on every format the kernel serves");
+        failures += check(q::fast_path_qualified(FastPath::AdaptiveMtp, {24, ActivationClass::A4, kv}) &&
+                              q::fast_path_qualified(FastPath::AdaptiveMtp, {16, ActivationClass::A16, kv}),
+                          "adaptive-mtp on the NVFP4 27B and the 35B");
+        failures += check(q::fast_path_qualified(FastPath::AdaptiveDFlash, {24, ActivationClass::A4, kv}) &&
+                              q::fast_path_qualified(FastPath::AdaptiveDFlash, {16, ActivationClass::A16, kv}) &&
+                              !q::fast_path_qualified(FastPath::AdaptiveDFlash,
+                                                      {24, ActivationClass::A16, kv, true}),
+                          "adaptive-dflash on the NVFP4 27B and the 35B, not the groupwise 27B");
+    }
+    failures += check(q::fast_path_qualified(FastPath::DecodeSplit64, {24, ActivationClass::A16, KvCacheStorage::Int8Group64, true}) &&
+                          q::fast_path_qualified(FastPath::PromptPv8, {16, ActivationClass::A16, KvCacheStorage::Int8Group64}),
+                      "the groupwise 27B's decode-split64 and the 35B's prompt-pv8 on INT8 KV");
+
+    // q4-w4a8: only where the text MLP gate/up is groupwise Q4; it fails its gate, so nowhere qualified.
+    const FastPathConfiguration groupwise{24, ActivationClass::A16, KvCacheStorage::Int8Group64, true};
+    failures += check(q::fast_path_applies(FastPath::Q4W4A8, groupwise, options),
+                      "q4-w4a8 must apply to a groupwise Q4 gate/up");
+    failures += check(!q::fast_path_applies(FastPath::Q4W4A8, int8_24, options),
+                      "q4-w4a8 must not apply without a Q4 gate/up");
+    failures += check(!q::fast_path_qualified(FastPath::Q4W4A8, groupwise),
+                      "q4-w4a8 failed its gate");
+    failures += check(q::describe(groupwise) == "24 heads, 16-bit activations, int8 KV, Q4 gate/up",
+                      "groupwise configuration description changed");
+
+    // --a8-activations' routes (A8Routes): the groupwise Q4 MLP gate/up's prefill calls take q4-w4a8's int8
+    // route, offloaded experts their 8-bit decode and prefill routes; the NVFP4 27B (its FP8 and NVFP4 sites
+    // already take the activations the artifact permits) and the 35B-A3B have none, so they refuse the flag.
+    {
+        const q::A8Routes groupwise_a8 = q::a8_activation_routes(groupwise);
+        failures += check(groupwise_a8.q4_gate_up && !groupwise_a8.experts && !groupwise_a8.experts_prefill &&
+                              groupwise_a8.describe().find("decode and verification: none") != std::string::npos,
+                          "the groupwise Q4 gate/up takes the 8-bit prefill route only");
+        FastPathConfiguration offloaded_a8 = int8_24;
+        offloaded_a8.offloaded_experts     = true;
+        const q::A8Routes experts_a8       = q::a8_activation_routes(offloaded_a8);
+        failures += check(experts_a8.experts && experts_a8.experts_prefill && !experts_a8.q4_gate_up &&
+                              experts_a8.describe().find("prefill: the routed experts") != std::string::npos,
+                          "offloaded experts take the 8-bit decode and prefill routes");
+        failures += check(!q::a8_activation_routes(int8_24).any() &&
+                              !q::a8_activation_routes({16, ActivationClass::A16, KvCacheStorage::Int8Group64}).any() &&
+                              !q::a8_activation_routes({24, ActivationClass::A16, KvCacheStorage::Int8Group64}).any(),
+                          "the NVFP4 27B, the 35B-A3B and a groupwise 27B without Q4 gate/up have no 8-bit route");
+    }
+
+    // sampled-mtp-drafts: MTP rounds of resident experts without n-gram copies; not yet qualified on
+    // any Qwen3.5 configuration (a candidate only).
+    mtp = options; // reset: the sampled-drafts cases below start from the plain options
+    mtp.speculative.backend      = infernix::SpeculativeBackend::Mtp;
+    mtp.speculative.draft_tokens = 3;
+    infernix::EngineOptions mtp_ngram = mtp;
+    mtp_ngram.speculative.ngram_draft_tokens = 16;
+    infernix::EngineOptions dflash2 = options;
+    dflash2.speculative.backend      = infernix::SpeculativeBackend::DFlash2;
+    dflash2.speculative.draft_tokens = 7;
+    FastPathConfiguration offloaded = int8_24;
+    offloaded.offloaded_experts     = true;
+    failures += check(q::fast_path_applies(FastPath::SampledMtpDrafts, int8_24, mtp) &&
+                          !q::fast_path_applies(FastPath::SampledMtpDrafts, int8_24, mtp_ngram) &&
+                          !q::fast_path_applies(FastPath::SampledMtpDrafts, int8_24, dflash2) &&
+                          !q::fast_path_applies(FastPath::SampledMtpDrafts, int8_24, options) &&
+                          !q::fast_path_applies(FastPath::SampledMtpDrafts, offloaded, mtp),
+                      "sampled-mtp-drafts applies to resident MTP rounds without copies only");
+    for (const auto kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Nvfp4Group16}) {
+        failures += check(!q::fast_path_qualified(FastPath::SampledMtpDrafts, {24, ActivationClass::A4, kv}) &&
+                              !q::fast_path_qualified(FastPath::SampledMtpDrafts, {16, ActivationClass::A16, kv}),
+                          "sampled-mtp-drafts is not qualified on Qwen3.5");
+    }
+    // router-mma: the offloaded MoE layers' router only (the resident MoE models' SparseMoe Op has its own
+    // MMA router), a candidate only.
+    failures += check(q::fast_path_applies(FastPath::RouterMma, offloaded, options) &&
+                          !q::fast_path_applies(FastPath::RouterMma, int8_24, options) &&
+                          !q::fast_path_qualified(FastPath::RouterMma, offloaded),
+                      "router-mma applies to offloaded experts only and is qualified nowhere on Qwen3.5");
+    // block-verification: chains with proposal laws (DFlash2, and MTP under sampled-mtp-drafts); a
+    // row's acceptance reads only that row, and it is a candidate only.
+    infernix::EngineOptions dflash = options;
+    dflash.speculative.backend      = infernix::SpeculativeBackend::DFlash;
+    dflash.speculative.draft_tokens = 7;
+    failures += check(q::fast_path_applies(FastPath::BlockVerification, int8_24, dflash2) &&
+                          q::fast_path_applies(FastPath::BlockVerification, int8_24, mtp) &&
+                          !q::fast_path_applies(FastPath::BlockVerification, int8_24, dflash) &&
+                          !q::fast_path_applies(FastPath::BlockVerification, int8_24, options) &&
+                          !q::couples_requests(FastPath::BlockVerification) &&
+                          !q::fast_path_qualified(FastPath::BlockVerification, int8_24),
+                      "block-verification applies to DFlash2 and MTP chains, keeps a request invariant "
+                      "and is qualified nowhere");
+    failures += check(infernix::parse_fast_path("block-verification") == FastPath::BlockVerification,
+                      "block-verification parses");
+    // univer-trees: fixed-table tree rounds of the drafters that build their trees (DFlash2, DFlash);
+    // not automatic widths, not MTP's leaf trees, not chains.
+    infernix::EngineOptions dflash2_trees = dflash2, dflash_trees = dflash, mtp_trees = mtp,
+                            auto_trees = dflash2;
+    dflash2_trees.speculative.draft_tree_nodes = {16};
+    dflash_trees.speculative.draft_tree_nodes  = {12};
+    mtp_trees.speculative.draft_tree_nodes     = {12};
+    auto_trees.speculative.draft_tree_auto     = true;
+    failures += check(q::fast_path_applies(FastPath::UniverTrees, int8_24, dflash2_trees) &&
+                          q::fast_path_applies(FastPath::UniverTrees, int8_24, dflash_trees) &&
+                          !q::fast_path_applies(FastPath::UniverTrees, int8_24, mtp_trees) &&
+                          !q::fast_path_applies(FastPath::UniverTrees, int8_24, auto_trees) &&
+                          !q::fast_path_applies(FastPath::UniverTrees, int8_24, dflash2) &&
+                          !q::couples_requests(FastPath::UniverTrees) &&
+                          !q::fast_path_qualified(FastPath::UniverTrees, int8_24),
+                      "univer-trees applies to fixed DFlash2/DFlash tree tables only, keeps a request "
+                      "invariant and is qualified nowhere");
+    failures += check(infernix::parse_fast_path("univer-trees") == FastPath::UniverTrees, "univer-trees parses");
+    // gdn-tree-closed-form: every engine with tree rounds (any drafter, fixed or automatic widths).
+    failures += check(q::fast_path_applies(FastPath::GdnTreeClosedForm, int8_24, dflash2_trees) &&
+                          q::fast_path_applies(FastPath::GdnTreeClosedForm, int8_24, dflash_trees) &&
+                          q::fast_path_applies(FastPath::GdnTreeClosedForm, int8_24, mtp_trees) &&
+                          q::fast_path_applies(FastPath::GdnTreeClosedForm, int8_24, auto_trees) &&
+                          !q::fast_path_applies(FastPath::GdnTreeClosedForm, int8_24, dflash2) &&
+                          !q::couples_requests(FastPath::GdnTreeClosedForm) &&
+                          q::fast_path_qualified(FastPath::GdnTreeClosedForm, int8_24) &&
+                          q::fast_path_qualified(FastPath::GdnTreeClosedForm,
+                                                 {16, ActivationClass::A16, KvCacheStorage::Nvfp4Group16}) &&
+                          !q::fast_path_qualified(FastPath::GdnTreeClosedForm, groupwise),
+                      "gdn-tree-closed-form applies to every tree configuration, keeps a request invariant "
+                      "and is qualified on the NVFP4 27B and the 35B-A3B");
+    failures += check(infernix::parse_fast_path("gdn-tree-closed-form") == FastPath::GdnTreeClosedForm,
+                      "gdn-tree-closed-form parses");
+    // q5-ksplit-mma: the 16-bit-activation (groupwise) artifacts' Q5 residual projections, on by the owner's
+    // decision where it measured faster (the groupwise 27B, INT8 KV) ahead of its gate; it keeps a request
+    // invariant. fp16-gdn-state likewise there.
+    failures += check(q::fast_path_applies(FastPath::Q5KSplitMma, groupwise, options),
+                      "q5-ksplit-mma must apply to the groupwise configuration");
+    failures += check(!q::fast_path_applies(FastPath::Q5KSplitMma,
+                                            {24, ActivationClass::A4, KvCacheStorage::Int8Group64}, options),
+                      "q5-ksplit-mma must not apply to 4-bit-activation artifacts");
+    failures += check(q::fast_path_qualified(FastPath::Q5KSplitMma, groupwise) &&
+                          !q::fast_path_qualified(FastPath::Q5KSplitMma,
+                                                  {24, ActivationClass::A16, KvCacheStorage::BFloat16, true}),
+                      "q5-ksplit-mma is qualified where it was measured faster only");
+    failures += check(q::fast_path_qualified(FastPath::Fp16GdnState, groupwise),
+                      "fp16-gdn-state is qualified on the groupwise 27B with INT8 KV");
+    failures += check(!q::couples_requests(FastPath::Q5KSplitMma),
+                      "q5-ksplit-mma must not couple requests");
+
+    std::cout << (failures == 0 ? "PASS" : "FAIL") << " fast-path selection\n";
+    return failures == 0 ? 0 : 1;
+}

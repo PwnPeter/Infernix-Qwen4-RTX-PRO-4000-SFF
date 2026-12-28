@@ -1,0 +1,40 @@
+add_library(infernix_core STATIC
+  read_only_file_posix.cpp
+  arena.cu
+  block_copy.cu
+  copy_batch.cpp
+  cpu_topology.cpp
+  gpu_telemetry.cpp
+  evictable_weight_pool.cu
+  vmm_arena.cu
+  device.cu
+  content_hash.cpp
+  direct_read_queue.cpp
+  direct_scratch_file.cpp
+  dtype.cpp
+  gpu_telemetry.cpp
+  host_load.cpp
+  host_memory.cpp
+  timer_resolution.cpp
+  host_memory_worker.cpp
+  host_worker_pool.cpp
+  io_priority.cpp
+  link_probe.cu
+  power_throttling.cpp
+  temporary_switches.cpp
+  vram_budget.cpp
+  gdn_replay_records.cpp
+  cyclic_kv_cache.cpp
+  host_context_arena.cpp
+  host_kv_arena.cpp
+  paged_kv_cache.cpp
+  linear_attention_state.cpp
+  layout.cpp
+  tensor.cpp
+  weight_view.cpp
+  decode_graph.cpp
+  decode_graph_gate.cu
+)
+infernix_internal_includes(infernix_core)
+infernix_cuda_archive(infernix_core)
+target_link_libraries(infernix_core PUBLIC infernix_cuda_runtime CUDA::nvtx3 CUDA::cuda_driver Threads::Threads)

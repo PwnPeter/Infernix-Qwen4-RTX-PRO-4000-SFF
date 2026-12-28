@@ -1,0 +1,261 @@
+#pragma once
+
+// The startup memory plans of an artifact with offloaded experts (Qwen3.8-Flash-Next,
+// docs/maintainer/qwen3_8-flash-next-design.md §19.3.7; Qwen3.5-122B-A10B, docs/maintainer/
+// qwen3_5-122b-offload-design.md §11). Host RAM: what the experts may take once a reserve stays
+// free for the system and every other allocation the engine will make is planned; one reserve
+// covers every pinned allocation.
+// Device memory: what the expert frames may take once the fixed allocations, a reserve for
+// Infernix's own later allocations and a headroom for the display and other programs are left.
+
+#include "core/host_memory.h"
+#include "core/vram_budget.h"
+#include "infernix/types.h"
+
+#include <cstdint>
+#include <optional>
+#include <string>
+
+namespace infernix::runtime::expert_offload {
+
+inline constexpr std::uint64_t kLedgerGiB = 1ULL << 30;
+// The ceiling on the expert-frame pool of an integrated (unified-memory) GPU in full mode, where
+// the pinned expert banks draw the same physical pool and cudaMemGetInfo cannot be trusted to see
+// them. Measured: one 128-token generation touches ~7,800 distinct experts (~20 GiB); beyond that
+// the extra frames only duplicate records the GPU can read straight from the banks. 32 GiB ~=
+// 12,400 frames ~= 1.6x the measured working set, and keeps the worst-case draw -- weights +
+// banks + cap + everything else -- at <= ~112 GiB of the 128 GiB physical pool.
+inline constexpr std::uint64_t kIntegratedFramePoolCapBytes = 32 * kLedgerGiB;
+
+struct HostMemoryDemand {
+    // Physical memory left free for the OS and other programs (--ram-free-mib).
+    std::uint64_t reserve = kDefaultRamFreeBytes;
+    // Pinned expert banks (all layers).
+    std::uint64_t expert_banks = 0;
+    // The model's other pinned weights (the token embedding).
+    std::uint64_t other_pinned = 0;
+    // Pinned and mapped allocations made after the model loads (the Program's buffers).
+    std::uint64_t later_pinned = 0;
+    // The prefix cache's pinned Host tier (--host-context-mib), pinned when the Program starts.
+    std::uint64_t prefix_cache = 0;
+    // Large pageable allocations made after planning (the n-gram row cache).
+    std::uint64_t pageable = 0;
+    // Transient load staging (bounce and upload slots), freed when the load ends.
+    std::uint64_t load_staging = 0;
+    // The process's pageable growth after planning.
+    std::uint64_t process_growth = kLedgerGiB;
+    // Page-frame and lock bookkeeping, as a fraction of every pinned byte.
+    double lock_overhead = 0.0025;
+    // Full mode needs this much beyond the banks, so the system is not run at the reserve's edge.
+    std::uint64_t full_margin = kLedgerGiB;
+    // --expert-ram-mib: at most this much RAM for the experts (less than full mode needs selects the
+    // SSD tier even when more is free). Empty: what the ledger leaves.
+    std::optional<std::uint64_t> expert_cap;
+    // What this process may still page-lock for the device (pin_room()); empty: no limit beyond
+    // RAM. Every pinned allocation draws on it; experts past it are kept resident in pageable RAM
+    // for the CPU (the SSD tier's resident records).
+    std::optional<std::uint64_t> pin_room;
+    // --expert-pin-mib: at most this much of the experts' RAM page-locked (less than the banks
+    // selects the SSD tier, the rest resident). Empty: what the pin room leaves.
+    std::optional<std::uint64_t> expert_pin_cap;
+};
+
+// Page-locking fails just below the adapter's shared system memory (VramSnapshot::shared_system:
+// 0.5 GiB below it on an RTX 5090); the ledger keeps this much further below it.
+inline constexpr std::uint64_t kPinRoomMarginBytes = 1ULL << 30;
+// What this process may still page-lock: the adapter's shared system memory less what is in use and
+// the margin (Windows WDDM, and WSL2 through DXCore); empty where the snapshot does not know the
+// shared size (native Linux).
+[[nodiscard]] std::optional<std::uint64_t> pin_room(const VramSnapshot& snapshot);
+
+enum class ExpertPlacement : std::uint8_t {
+    Full, // every expert bank pinned in RAM
+    Tier, // the SSD tier: RAM holds part of the experts; the rest is read from the artifact
+};
+
+struct HostMemoryLedger {
+    HostMemorySnapshot snapshot;
+    HostMemoryDemand demand;
+    // Everything but the experts: other and later pins with their lock overhead, pageable caches,
+    // staging and growth.
+    std::uint64_t planned = 0;
+    // What the experts may take (including the pinned part's lock overhead), never more than full
+    // mode needs.
+    std::uint64_t expert_ram = 0;
+    // Full mode's need: the banks with their lock overhead plus the margin.
+    std::uint64_t full_need = 0;
+    // The SSD tier's split of expert_ram: page-locked slots the device reads (with their lock
+    // overhead), and resident pageable records only the CPU reads (beyond the pin room).
+    std::uint64_t expert_pinned   = 0;
+    std::uint64_t expert_pageable = 0;
+    // The pin room or --expert-pin-mib (pin_capped), not RAM, kept the experts from full mode:
+    // expert_pageable is the part that could not be pinned.
+    bool pin_limited = false;
+    bool pin_capped  = false;
+    // The commit limit, not physical memory, bounded expert_ram (a small page file).
+    bool commit_limited = false;
+    // expert_cap bounded expert_ram; the cap asked for more than the ledger leaves (an error).
+    bool capped        = false;
+    bool cap_too_large = false;
+    ExpertPlacement placement = ExpertPlacement::Tier;
+
+    // One log line: the inputs and the outcome.
+    [[nodiscard]] std::string describe() const;
+    // One plain line for the console: free RAM and where the experts go (describe() has every term).
+    [[nodiscard]] std::string summary() const;
+};
+
+[[nodiscard]] HostMemoryLedger plan_host_memory(const HostMemorySnapshot& snapshot, const HostMemoryDemand& demand);
+
+// The exclusive RAM layout's tier for an engine whose experts share one record size (ExpertOffload;
+// Qwen3.5-122B-A10B design §11.3; Qwen3.8-Flash-Next's Program sizes its own, with its layer walk's stream
+// slots and record-size pools): the warm start seeds `seeded` frames and RAM holds every other expert plus
+// `shadows`, RAM copies of VRAM experts for what VRAM gives back without a promotion: a prefill's loan of
+// `loan_frames`, the copies decode's swaps hold at that moment (a sixteenth of the frames, as Flash-Next
+// measured) and the elastic KV's growth of `kv_frames`. The seeds never take the frames the shadows cover, so
+// a first loan finds them free.
+struct ExclusiveTier {
+    std::uint64_t seeded  = 0; // frames the warm start fills at most
+    std::uint64_t shadows = 0; // the shadow floor (HostExpertTier::Options::shadow_floor)
+    std::uint64_t slots   = 0; // expert slots: every key but the seeds, and the shadows (0: no exclusive tier)
+};
+// `seed_share`: the share of the frames the warm start would fill without the shadows' bound. Empty when the
+// shadows take every frame (the layout would keep nothing out of RAM).
+[[nodiscard]] ExclusiveTier plan_exclusive_tier(std::uint64_t keys, std::uint64_t frames, std::uint64_t loan_frames,
+                                                std::uint64_t kv_frames, double seed_share);
+
+// Whether the snapshot leaves room for full mode once everything else planned is subtracted (the
+// physical term of plan_host_memory alone -- commit limits cannot apply to a decision about
+// physical DRAM). Exported for the engine's integrated-device choice between full mode and the
+// capped fallback.
+[[nodiscard]] bool fits_full(const HostMemorySnapshot& snapshot, const HostMemoryDemand& demand);
+
+// What this process's Host side draws from a unified (integrated GPU) pool: every allocation the RAM
+// ledger plans -- its pins with their lock overhead, the pageable caches, the load staging, the
+// process's growth and the RAM reserve that must stay free on both sides -- plus `host_expert_bytes`,
+// the expert bytes it actually pins there (the ledger's expert share: the banks in full mode, the RAM
+// slots in the SSD tier; 0 with the banks on device). The frames are sized from the same physical
+// pool, so they subtract exactly this; otherwise the two ledgers spend the pool twice.
+[[nodiscard]] std::uint64_t shared_host_claim(const HostMemoryDemand& demand, std::uint64_t host_expert_bytes);
+
+// ---------------------------------------------------------------- device memory
+
+inline constexpr std::uint64_t kLedgerMiB = 1ULL << 20;
+// The margin kept below the OS budget (Windows WDDM). The display headroom applies to device free
+// memory only, so a budget below free memory is not stacked on it.
+inline constexpr std::uint64_t kVramBudgetMarginBytes = 64 * kLedgerMiB;
+// Device memory one CUDA graph executable may take once instantiated (graphs are captured lazily,
+// after sizing).
+inline constexpr std::uint64_t kGraphExecutableBytes = 4 * kLedgerMiB;
+
+struct VramDemand {
+    // --vram-headroom-mib; empty selects it from the display state.
+    std::optional<std::uint64_t> headroom;
+    // The frame pool shrinks at runtime when the display or another program needs memory. Without
+    // that nothing absorbs their growth, so the automatic headroom and the graph reserve are larger.
+    bool elastic = false;
+    // CUDA graph executables the Program may instantiate after sizing, and what each may take: a fixed
+    // pool reserves for all of them (internal_reserve); an elastic one shrinks for them instead.
+    std::uint32_t graphs      = 0;
+    std::uint64_t graph_bytes = kGraphExecutableBytes;
+    // Device allocations still to be made besides the frames (taken from free memory and budget).
+    std::uint64_t fixed = 0;
+    // Pinned host memory already held by this process (the Full-mode expert banks and embedding).
+    // On a discrete GPU it lives in a different pool and is ignored; on an integrated (unified
+    // memory) GPU every byte of it draws on the same pool the frames come from, so the frames must
+    // not be sized as if it were absent.
+    std::uint64_t pinned_banks = 0;
+    // Integrated GPUs only: the rest of this process's claim on the one physical pool -- its Host-side
+    // allocations that are not part of `fixed` (its pins, the n-gram row cache, the SSD tier's RAM
+    // slots, its heap growth) plus the RAM reserve (--ram-headroom-mib) that must stay free on both
+    // sides. The RAM ledger charges these against MemAvailable; the frames are sized from the same
+    // number, so without this term the two ledgers spend the pool twice. 0 on a discrete GPU, where
+    // Host memory is a different pool.
+    std::uint64_t shared_host_bytes = 0;
+    // One expert frame, and the most frames the residency uses.
+    std::uint64_t frame_bytes = 0;
+    std::uint32_t max_frames  = 0;
+    // An absolute ceiling on what the frames may take, regardless of the reported free memory.
+    // Integrated GPUs need it: cudaMemGetInfo under-reports the pool there (it counts only the
+    // device-side share, while the pinned banks draw the same physical pages through the host side),
+    // so sizing off the report would let the pool overshoot the pool itself. 0: no ceiling.
+    std::uint64_t frame_pool_cap = 0;
+};
+
+struct VramSizing {
+    VramSnapshot snapshot;
+    VramDemand demand;
+    std::uint64_t headroom = 0; // left free for the display and other programs
+    std::uint64_t reserve  = 0; // for Infernix's own allocations after sizing (graph executables)
+    // What the frames may take; negative when the fixed allocations alone do not fit.
+    std::int64_t frame_bytes = 0;
+    bool budget_limited      = false; // the OS budget, not free memory, bounded frame_bytes
+    std::uint32_t frames     = 0;
+
+    // One log line: the inputs and the outcome.
+    [[nodiscard]] std::string describe() const;
+};
+
+// CUDA graph executables a Program instantiates at most: one decode graph per batch size, and with
+// speculation a verification graph per batch size and width, and the MTP drafter's catch-up (per
+// batch size and width) and draft graphs (per batch size and step), twice with sampled drafts
+// (sampled-mtp-drafts: rounds with a sampled row replay a sampling draft graph), or the DFlash2
+// drafter's proposal (per batch size) and context catch-up (per batch size and width) graphs.
+[[nodiscard]] std::uint32_t graph_bound(std::uint32_t lanes, std::uint32_t max_width, std::uint32_t mtp_draft_tokens,
+                                        bool sampled_drafts = false, std::uint32_t dflash2_draft_tokens = 0);
+// The headroom left for the display and other programs: the requested one, else 256 MiB without a
+// display and, with one (or when unknown), 512 MiB for an elastic pool or 1 GiB for a fixed one.
+[[nodiscard]] std::uint64_t display_headroom(DisplayState display, bool elastic, std::optional<std::uint64_t> requested);
+// The reserve for Infernix's own allocations after sizing (graph executables, the driver's): 128 MiB
+// for an elastic pool, whose shrinks absorb the rest; max(256 MiB, 128 MiB + one allowance per graph)
+// for a fixed one.
+[[nodiscard]] std::uint64_t internal_reserve(std::uint32_t graphs, std::uint64_t graph_bytes, bool elastic);
+// frame_bytes = min(F - fixed - headroom, B - fixed - 64 MiB) - reserve, with F the device free
+// memory and B the OS budget less this process's usage (no budget: F's bound alone); frames =
+// clamp(frame_bytes / frame size, 0, max_frames).
+[[nodiscard]] VramSizing size_expert_frames(const VramSnapshot& snapshot, const VramDemand& demand);
+
+// The runtime law of an elastic frame pool (design §19.3.7): from the latest snapshot, the pool's
+// size and the time, the frame count it should have. Pure and single-threaded; the Program guards
+// it. The reserve is spent only by Infernix's own allocations after sizing (graph executables): with
+// an OS budget, the growth of this process's usage other than the pool's.
+class VramControl {
+public:
+    // `demand` as sized at startup (elastic); `usage` and `pool_bytes` at that moment.
+    VramControl(const VramDemand& demand, std::uint64_t chunk_bytes, std::uint64_t usage, std::uint64_t pool_bytes,
+                double grow_delay_seconds = 30.0);
+
+    struct Decision {
+        std::uint32_t frames = 0; // the frame count to resize to (the current one: no change)
+        bool shrink          = false;
+        bool grow            = false;
+        bool pressure        = false; // free memory below half the headroom, or the budget exceeded
+    };
+    // Shrinks at once when free memory falls below half the headroom or this process is over its
+    // OS budget, to one chunk below the sizing function's target; grows toward the target once it
+    // has stayed two chunks above the pool for the grow delay, by at most four chunks a boundary
+    // while rounds run and all at once when `idle`.
+    [[nodiscard]] Decision decide(const VramSnapshot& snapshot, std::uint64_t pool_bytes, std::uint32_t frames,
+                                  double now_seconds, bool idle);
+    // The frame count the sizing function gives now (no hysteresis).
+    [[nodiscard]] std::uint32_t target(const VramSnapshot& snapshot, std::uint64_t pool_bytes) const;
+    [[nodiscard]] std::uint64_t headroom(DisplayState display) const;
+    [[nodiscard]] std::uint64_t reserve_left(const VramSnapshot& snapshot, std::uint64_t pool_bytes) const;
+    // A fixed allocation grew (positive) or shrank by `bytes` since sizing (the elastic KV pool, design
+    // §19.3.11): it is not the reserve's use.
+    void account_fixed(std::int64_t bytes) noexcept {
+        usage_at_sizing_ = static_cast<std::uint64_t>(static_cast<std::int64_t>(usage_at_sizing_) + bytes);
+    }
+
+private:
+    [[nodiscard]] std::int64_t frame_bytes(const VramSnapshot& snapshot, std::uint64_t pool_bytes) const;
+
+    VramDemand demand_;
+    std::uint64_t chunk_;
+    std::uint64_t usage_at_sizing_;
+    std::uint64_t pool_at_sizing_;
+    double grow_delay_;
+    double grow_since_ = -1.0; // when the target first stood two chunks above the pool; < 0: not now
+};
+
+} // namespace infernix::runtime::expert_offload

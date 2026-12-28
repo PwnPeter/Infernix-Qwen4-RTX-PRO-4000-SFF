@@ -1,42 +1,121 @@
 <p align="center">
-  <img src="assets/logo.png" width="128" height="128" alt="Infernix recipe emblem">
+  <img src="assets/logo.png" width="128" height="128" alt="Infernix SM120a emblem">
 </p>
 
-# Infernix · Qwen4 35B A3B on RTX PRO 4000 SFF
+# Infernix · Qwen4 35B A3B on RTX PRO 4000 Blackwell SFF (Wave 10)
 
-FastQ-RHT16 NVFP4 with DFlash2 and vision on one **24 GB NVIDIA RTX PRO 4000 Blackwell SFF (SM120)**. Infernix reads the PLE table from NVMe and serves through an offline rootless Podman container.
+Full **Wave 10 SM 12.0a-optimized C++20/CUDA inference engine** for **Qwen4-35B-A3B** (FastQ-RHT16 NVFP4 + DFlash2 speculative decoding + SSD-backed PLE + vision) tuned for a single **24 GiB NVIDIA RTX PRO 4000 Blackwell SFF (`SM 12.0a`, `60 W` TDP)** running inside an offline, read-only, rootless Podman container under **stock seccomp**.
 
-[Quick start](#quick-start) · [Benchmark](#benchmark-at-60-w) · [Runtime isolation](#runtime-isolation) · [Upstream](#upstream-and-license)
+Based on [**Wallawalla47/Infernix**](https://github.com/Wallawalla47/Infernix) (and [**eugene-kamenev/Infernix-dgx-spark-gb10**](https://github.com/eugene-kamenev/Infernix-dgx-spark-gb10), derived from [**Neroued/ninfer**](https://github.com/Neroued/ninfer)), licensed under **Apache-2.0** ([`LICENSE`](LICENSE)).
 
-| Serving profile | Setting |
-| --- | --- |
-| Weights | FastQ-RHT16 NVFP4, DFlash2 draft and PLE sidecar |
-| Context | **163,840 tokens shared across 2 request lanes**, NVFP4 KV |
-| Storage | **43.86 GB** (40.85 GiB) for the three artifacts, including the 20.48 GB SSD-backed PLE table |
-| Prefill | **1,536 tokens per chunk** |
-| Checks | Two-image recognition, one tool call, 4,056 tokens reused in a continued chat, 3/3 markers retrieved in 38,966 input tokens |
+[Benchmarks](#real-silicon-benchmarks-60-w-tdp) · [1M-Token Perplexity](#exact-1044557-token-perplexity-gate) · [Architecture (Waves 1–10)](#key-optimizations-waves-110) · [Quick Start](#quick-start) · [Upstream & License](#upstream-and-license)
 
-The 163,840-token pool is the combined KV budget for both requests. Display or background GPU use may require a smaller context.
+---
 
-## Quick start
+## Hardware & Qualification Constraints
 
-**Requirements** · Linux x86-64, rootless Podman with `crun`, an NVIDIA driver compatible with CUDA 13.3 and a working NVIDIA Container Toolkit CDI device. Check the device with `nvidia-ctk cdi list`. Setup also uses Git, Bash, GNU coreutils, `tar`, Python 3, the Hugging Face CLI (`hf`) and network access. The build uses pinned CUDA 13.3.1 images on Ubuntu 24.04. Package installation needs network access. The compile step runs offline.
+Every benchmark below was measured live on real silicon under strict, production-identical constraints:
 
-**1. Build the image and fetch the weights**
+| Parameter | Value |
+|---|---|
+| **GPU** | NVIDIA RTX PRO 4000 Blackwell SFF (`SM 12.0a`, `24,467 MiB` GDDR7 ECC, **`60 W` TDP**) |
+| **Toolchain** | CUDA `13.3.1` (`NVCC 13.3.73`), native `sm_120a` (`74` cubins, `0` PTX, `0` new stack/local spills) |
+| **Container Isolation** | Rootless Podman, **stock seccomp** (`Seccomp: 2`), `--read-only`, `--network=none`, `--cap-drop=ALL`, `7,168 MiB` RAM limit |
+| **Artifacts (exact pinned)** | `Qwen4-35B-A3B-NVFP4-FastQ-RHT16` (`22.83 GB`) + SSD-backed PLE n-gram table (`20.48 GB`, `O_DIRECT`) + `DFlash2` drafter (`549.5 MB`), `INFERNIX_DRAFT_EXPERT_PRUNE=0` |
+| **Serving Profile** | **`163,840`-token** shared `nvfp4` KV pool across **2 concurrent lanes**, `1,536`-token prefill chunks, `4,096 MiB` host prefix tier, **`--vision` active** |
+| **Quality & Contract Gates** | Exact `1,044,557`-token `perplexity-1m` delta `<= +0.15%`, `/v1/decide` `1e-16` parity, tool calling, reasoning, 2-image vision, `36/36` offline host tests |
+
+---
+
+## Real-Silicon Benchmarks (`60 W` TDP)
+
+Measured live on **NVIDIA RTX PRO 4000 Blackwell SFF (`60 W` TDP, CUDA `13.3.1`, stock Podman seccomp)** on 2026-12-28. All rates are **tokens/s** unless noted.
+
+### Wave 10 Live Shootout vs Stock Baseline
+
+| Workload / Metric | Stock Prod (`9891ac7`) | **Wave 10 Champion (`Astra W10`, `9ab66715`)** | Co-Champion (`Opus W10`, `5460f56c`) | Wave 1–10 All-Time Record | Gain vs Stock |
+|---|---:|---:|---:|---|---:|
+| **Exact `perplexity-1m` (`1,044,557` tok)** | ref `5.160721` (`835.1 tok/s`) | **`5.157848` (`-0.0557%`)** @ `905.5 tok/s` | `5.163302` (`+0.0500%`) @ **`919.7 tok/s`** | **Both PASS (`<= +0.15%`) by 3×** | `-0.0557%` PPL / `+8.4%` rate |
+| **Host Tests / ELF / Spills** | — | **`36/36 PASS`**, `74 × sm_120a`, `0` PTX, `0` new spills | `PASS`, `sm_120a`, `0` PTX, `0` new spills | 100% PASS | — |
+| **`SSD_aio_stalls` (PLE Direct I/O)** | N/A | **`0` (`68 → 0` eliminated)** | `18` (`max_wait 9.6 ms`) | **`0` stalls** | Eliminated |
+| **Cold Prefill `4K`** | `4,690` | **`6,076.9`** | `5,912.4` | `6,205.6` (W7 cold) | **`+29.6%` (`+32.3%` peak)** |
+| **Cold Prefill `25.6K`** | `4,590` | **`5,959.5`** | `5,819.8` | `6,141.7` (W7 cold) | **`+29.8%` (`+33.8%` peak)** |
+| **Cold Prefill `51.2K`** | `4,490` | **`5,834.2`** | `5,810.5` | `6,019.3` (W7 cold) | **`+29.9%` (`+34.1%` peak)** |
+| **Short C1 Prose avg** | `127` | **`133.26`** (`138.12` / `128.40`) | **`134.73`** (`136.44` / `133.03`) | `138.97` (W8 cold) | **`+4.9%` (`+9.4%` peak)** |
+| **Short C1 Code avg** | `238` | **`240.20`** (`216.2` / `264.2`) | `236.29` (`198.8` / `273.8`) | `257.74` (W5/W7 peak) | **`+0.9%` (`+8.3%` peak)** |
+| **Short C2 Wall Aggregate** | `172` | **`194.12`** | `183.78` | `201.44` (W7 peak) | **`+12.9%` (`+17.1%` peak)** |
+| **Short C2 Server Decode Agg** | — | **`563.57`** (`570.89` rep2, lane 0 `439.88`) | `525.76` | **`563.57` (Wave 10 Record)** | — |
+| **`100K` C1 Prefill / Decode / Needle** | `4,410 / 138` | **`5,728.6 / 150.80` (`True`)** | `5,485.5 / 131.84` (`False`) | `5,750.3` (W5) / **`157.65`** (W9) | **`+29.9%` PP / `+9.3%` TG** |
+| **`2×75K` C2 Prefill / Wall TG / Srv TG** | `4,320 / 176` | **`5,611.9 / 201.92`** (`404.58` srv, `1/2`) | `5,352.3 / 196.39` (`390.98` srv, **`2/2`**) | `5,748.5` (W8) / **`204.23`** (W7) | **`+29.9%` PP / `+14.7%` TG** |
+| **Boot to Ready** | `15 s` | `32 s` (`0` NaN) | **`15 s`** (`0` NaN) | `15 s` (W8–W10) | — |
+| **Peak VRAM / Container RAM** | `23.6 GiB / 4.6 GiB` | **`23,450 MiB / 5,844.1 MiB`** | `23,450 MiB / 6,080.6 MiB` | `5,766.9 MiB` (W7 cold) | Within `7,168 MiB` cgroup |
+| **Peak Temp / Median SM Clock** | — | **`72.9 °C / 945.0 MHz`** | `78.1 °C / 930.0 MHz` | `67–73 °C` @ `60 W` TDP | — |
+| **Contract (`decide` / tool / reason / vision)** | PASS | **`PASS` (`1.17 s` 2-image vision)** | `PASS` (`1.60 s` 2-image vision) | `0.96 s` (W8), `1e-16` `/v1/decide` | 100% PASS |
+
+### Exact `1,044,557`-Token Perplexity Gate
+
+Evaluated with `infernix-perplexity` (`context=4096`, `stride=2048`, `prefill-chunk=1536`, `kv=nvfp4`, `--expert-a4-activations`) against the strict `ORDERED_MOE=1` reference build (all GPU wave switches disabled):
+
+| Corpus Domain (`tokens`) | Strict Reference (`ORDERED_MOE=1`) | **Wave 10 Champion (`Astra W10`)** | Co-Champion (`Opus W10`) |
+|---|---:|---:|---:|
+| `chinese_reference` (`262,022`) | `6.663341` | **`6.655754`** (`-0.114%`) | `6.662570` (`-0.012%`) |
+| `english_long_form` (`261,408`) | `9.529259` | `9.538302` (`+0.095%`) | `9.540530` (`+0.118%`) |
+| `english_reference` (`261,223`) | `6.618766` | **`6.606880`** (`-0.180%`) | `6.620022` (`+0.019%`) |
+| `ninfer_code` (`259,904`) | `1.676175` | **`1.675777`** (`-0.024%`) | `1.677426` (`+0.075%`) |
+| **OVERALL (`1,044,557` tokens)** | **`5.160721`** (`835.1 tok/s`) | **`5.157848` (`-0.0557%`, `905.5 tok/s`)** | **`5.163302` (`+0.0500%`, `919.7 tok/s`)** |
+
+### Competitive Stacks Context (Verified 2026-12-28)
+
+| Stack / Engine | Hardware / Power | Weight Fidelity | Cold PP (`tok/s`) | Decode `C1` (`tok/s`) | Decode `C2` / `C4` (`tok/s`) | Notes |
+|---|---|---|---|---|---|---|
+| **This Repo (`Wave 10 Champion`)** | **RTX PRO 4000 SFF (`60 W`, `24 GiB`)** | **NVFP4-FastQ + SSD PLE (`-0.0557%` 1M PPL)** | **`6,077–6,206` (`4K`) · `5,960–6,142` (`25.6K`) · `5,834–6,019` (`51.2K`)** | **`133.3–139.0` prose · `240.2–257.7` code · `150.8–157.7` @ `100K`** | **`194.1–201.4` wall C2 · `563.6` srv C2 · `201.9` @ `2×75K`** | **+30–34% PP & +13–17% C2 vs stock Infernix at 60 W** |
+| `Wallawalla47/Infernix` stock (`9891ac7`) | RTX PRO 4000 SFF (`60 W`, `24 GiB`) | NVFP4-FastQ + SSD PLE | `4,490–4,690` | `127` prose / `238` code | `172` wall C2 | Baseline measured on identical card & 60 W limit |
+| `Wallawalla47/Infernix` stock | RTX 5090 (`575 W`, `32 GiB`) | NVFP4 / FP8 | `30,341` | `605` | `725` C4 | 9.6× power budget & 32 GiB VRAM |
+| `sfumato-ai/seppia` (BUSL-1.1) | RTX 5090 (`575 W`, `28.5 GiB` VRAM) | NVFP4 + DFlash2 | `35,387` | `847.9` | `1,056` C4 | Exceeds 24 GiB VRAM without host/SSD offload |
+| `jesdga95/basalt v0.11.0` | RTX 5090 (`575 W`, `32 GiB`) | NVFP4 + MXFP8 | `34,121` (`+12%` vs stock Infernix) | `541` (`-11%`) | `627` C4 (`-14%`) | Our Wave 10 PP gain (`+30–34%`) surpasses its `+12%` delta |
+| `NInfer` / `vLLM v0.36` / `SGLang v1.0.1` | RTX 5090 (`575 W`, `32 GiB`) | NVFP4 / FP8 | Lower on 160K | `461` / `299` / `255` | Lower | 1.3×–2.4× slower than stock Infernix |
+
+---
+
+## Key Optimizations (Waves 1–10)
+
+Full wave-by-wave engineering designs and verification records are preserved in [`ARCHITECTURE.md`](ARCHITECTURE.md), [`FINAL_SUMMARY.md`](FINAL_SUMMARY.md), [`VERIFY_RTX.md`](VERIFY_RTX.md), and [`docs/waves/`](docs/waves/):
+
+1. **Zero-Stall SSD PLE Direct I/O (`SSD_aio_stalls: 68 → 0`)**: Latches the 16-thread positional `ReaderPool` under confirmed-lead/automatic pressure and keeps speculative `PLE_CANDIDATE` preparation strictly CPU-hash-only — eliminating speculative NVMe contention while recovering `+39 tok/s` C1 prose, `+37 tok/s` C1 code, and `+74 tok/s` `2×75K` C2 vs Wave 9.
+2. **Deferred & Sparse-Packed Host Clock Cache**: Releases the GPU publication gate before host Clock replacement work and packs first writes into per-slab prefixes (`866 MiB` planned host Clock, `6,291,456` two-way GPU PLE slots, cutting container RAM `-116 MiB` below Wave 7).
+3. **Native `sm_120a` CUDA Kernels (Zero PTX, Zero New Spills)**:
+   - `QSA_QUERY` (BF16-rounded Hadamard query preparation once per split NVFP4 attention call)
+   - `ROUTER_SCORE` & `ROUTER_SCORE_PAIR` (shared resident MoE routing score for solo and paired lanes)
+   - `GDN_DIRECT_GROUP` & `GDN_PREFILL` (fused Gated Delta Net prefill convolution & gate preparation)
+   - `TAP_RMS` (fused 4-stream residual inverse-RMS tap in NVFP4 packer lane order)
+   - `SpecLayout` packed pair-order word (`INFERNIX_RTX_PAIR_ORDER=1`, independently switchable) and `DRAFT_TAIL` DFlash2 overlap
+4. **Strict Linked Stack & Dependency Ordering Verification**: Automated offline gates enforce `74 × sm_120a` cubins, `0` PTX, `<= 40` inherited stack exceptions (`0` new/increased STACK or LOCAL), and branch-local GDN dependency ordering across both `infernix-serve` and `infernix-perplexity`.
+
+---
+
+## Quick Start
+
+### Requirements
+
+- Linux `x86_64`, **rootless Podman** with `crun`, NVIDIA driver compatible with **CUDA 13.3**, and NVIDIA Container Toolkit CDI (`nvidia-ctk cdi list`).
+- Local SSD filesystem supporting `O_DIRECT` (do **not** place the PLE `.ngram` volume on tmpfs or NFS/SMB).
+- Git, Bash, GNU coreutils, Python 3, and the Hugging Face CLI (`hf`).
+
+### 1. Verify, Build & Download Pinned Weights
 
 ```bash
-./scripts/build.sh --check     # Verify the pinned source and apply the patch in a temporary directory
-./scripts/build.sh             # Build the local image without GPU passthrough
-./scripts/weights.sh download  # Download the three pinned artifacts and verify their SHA-256 digests
+./scripts/build.sh --check     # Verify Containerfile, scripts, and in-repo source tree
+./scripts/build.sh             # Build localhost/infernix-qwen4-sm120:wave10 (rootless Podman)
+INFERNIX_WEIGHTS=/path/to/ssd/weights ./scripts/weights.sh download
 ```
 
-The weights directory defaults to `weights/`. Use `INFERNIX_WEIGHTS=/absolute/ssd/path` for both download and startup to place it elsewhere. Use a dedicated directory on a local SSD filesystem that supports `O_DIRECT`. Keep the artifacts off tmpfs, network shares and filesystems that lack direct I/O. Allow additional disk space for container images and the build.
+`weights.sh` downloads the three digest-pinned artifacts (`43.86 GB` total) and verifies every SHA-256 checksum strictly.
 
-**2. Start the server and send a request**
+### 2. Start the Isolated Server & Query
 
 ```bash
-./scripts/serve.sh start
-./scripts/serve.sh logs       # Wait for the model to load
+INFERNIX_WEIGHTS=/path/to/ssd/weights ./scripts/serve.sh start
+./scripts/serve.sh logs        # Wait for READY
 ./scripts/serve.sh health
 ./scripts/serve.sh models
 ./scripts/serve.sh chat <<'JSON'
@@ -45,52 +124,20 @@ JSON
 ./scripts/serve.sh stop
 ```
 
-`chat` and `responses` accept JSON on stdin. Set `INFERNIX_GPU` to select an NVIDIA CDI index. It defaults to `0`. `./scripts/serve.sh start --dry-run` prints the launch command without loading weights.
+Set `INFERNIX_GPU=<index>` (default `0`) to pick the CDI GPU index. Run `./scripts/serve.sh start --dry-run` to inspect the exact rootless Podman launch command.
 
-## Benchmark at 60 W
+### 3. Run the Exact `perplexity-1m` Verification
 
-On this card, 1,536-token prefill chunks with automatic DFlash2 lengths and the optional `UniverTrees` path disabled raised prefill throughput by **55%**. Each of the three paired runs improved by 51–55%. The 2,048-token configuration failed the memory check with the same context and vision settings.
+The built container also installs `/usr/local/bin/infernix-perplexity` alongside `/usr/local/bin/infernix-serve`. See [`VERIFY_RTX.md`](VERIFY_RTX.md) for the exact rootless Podman scorer invocation and offline test suite (`tests/run_offline.sh`).
 
-The generation gains varied. Two of three paired code results were within 1% of the previous recipe. Two-client throughput rose in two runs and fell by 1.2% in the third. We retained the original DFlash2 checkpoint after a short comparison with [IncoAI](https://huggingface.co/agostino-code/Qwen4-35B-A3B-DFlash2-IncoAI-Infernix). A fixed seven-token proposal window with adaptive downshift was slower on these prompts.
+### 4. Historical Benchmarks
 
-**Check the output budget.** In a separate 24-question technical quiz with a 768-token answer cap, the previous recipe scored 22/24 with one truncated answer. The candidate scored 19/24 with four truncations. Both answered 3/5 correctly when we replayed the five questions missed by either version with a 2,048-token cap. Two candidate answers still ran out of space. The quiz is a small diagnostic and does not establish equal quality.
+Earlier 60 W recipe measurements and the standalone benchmark harness remain in [`benchmarks/`](benchmarks/) (`benchmarks/measure.py`, `benchmarks/rtx-pro-4000-sff-60w-refresh.json`, `benchmarks/rtx-pro-4000-sff-60w.json`).
 
-| Workload · tokens/s | `89497340` · 512 | `c6065921` · 1,536 | Change |
-| --- | ---: | ---: | ---: |
-| Prefill · 4,025 input tokens | 3,119.6 | **4,838.4** | +55.1% |
-| Prose · 384 output tokens | 121.8 | **125.6** | +3.1% |
-| Code · 384 output tokens | 224.4 | **231.9** | +3.3% |
-| Two concurrent requests · aggregate¹ | 151.8 | **169.8** | +11.9% |
+---
 
-The two columns use the same FastQ weights, NVFP4 KV, shared 163,840-token budget, two lanes, 4,096 MiB host prefix tier and SSD-backed PLE. Both use a 60 W power limit. Peak sampled GPU memory in the candidate throughput runs was **23,630 MiB**.
+## Upstream and License
 
-Each column summarizes three runs. Each run starts with a warm-up and a prefill probe, then generates 384 tokens on each of two prose and two code prompts. The first three rows use engine counters and the median of the three run medians. Prompts use greedy sampling, reasoning disabled and zero cached input tokens. Generated text can vary even at temperature zero. Small changes in decode speed may reflect the output or thermals.
-
-¹ The last row measures both clients together. Two local HTTP requests start together with the last two prompts in `measure.py` and 256 output tokens each. The rate is 512 divided by elapsed wall time, including prefill. The default benchmark covers the first three rows. Add `--two-clients` to run the same pair through Podman. Its wall time includes two extra `podman exec` invocations, so the rate can be lower than direct HTTP.
-
-[Per-prompt measurements and hashes](benchmarks/rtx-pro-4000-sff-60w-refresh.json) · [Earlier 131,072-token run](benchmarks/rtx-pro-4000-sff-60w.json)
-
-To repeat the serial benchmark on a free GPU at the same power limit, use a fresh server for each round and reverse the prompts in round two.
-
-```bash
-./scripts/serve.sh start
-# Wait for ./scripts/serve.sh health to succeed.
-python3 benchmarks/measure.py  # Add --reverse for round two.
-./scripts/serve.sh stop
-```
-
-The benchmark reads server counters independently of the `podman exec` wrapper and leaves the GPU power setting unchanged.
-
-## Runtime isolation
-
-- **Network.** The server binds to loopback inside `--network=none`. The client uses `podman exec`. The container publishes no host port and mounts neither a host home directory nor a container socket.
-- **Files and devices.** Podman passes one CDI GPU and the three read-only artifact files. The root filesystem is read-only, all Linux capabilities are dropped and privilege escalation is disabled. A bounded tmpfs holds temporary files and CUDA cache.
-- **SELinux.** Private labels apply to the dedicated artifact mounts by default. If a host rejects NVIDIA access under SELinux, `INFERNIX_DISABLE_SELINUX_LABEL=1` disables label separation for this container alone. Rootless execution, the isolated network and read-only mounts still apply.
-- **Host memory.** Weight and PLE reads use direct I/O. An optional 4,096 MiB host tier retains reusable session state. The cgroup sets both its RAM limit and its combined memory-plus-swap limit to 7,168 MiB. Stop the container before restarting with a smaller context or prefix tier.
-
-## Upstream and license
-
-- **Engine.** The recipe pins [Infernix `c6065921`](https://github.com/eugene-kamenev/Infernix-dgx-spark-gb10/commit/c6065921b6b1e824bd0ff71050474a47e7ca78da). The [SM120 patch](patches/sm120-ssd.patch) targets `120a-real`, splits CUDA device-link operator groups, adds bounded `O_DIRECT` reads for the artifact and PLE volume, and carries the tested vision memory and native Qwen chat-template changes. The build checks for an SM120a cubin. Base CUDA images are digest-pinned. A clean local binary digest can differ with the build environment.
-- **Updates.** The [weekly workflow](.github/workflows/check-upstream.yml) and `./scripts/check-upstream.sh` compare public metadata and report revision drift. To repin, update the [pins](scripts/pins.sh), regenerate or rebase the patch as needed, and update artifact hashes and sizes when they change. Verify the patch with `build.sh --check`, rebuild and repeat text, vision, continued-chat and matched throughput tests on the target GPU before replacing a qualified recipe.
-- **Model.** [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) reaches this recipe through [RadixArk NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) and the [pinned FastQ conversion and PLE sidecar](https://huggingface.co/eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix/tree/a3907a25a16b38ba82c20ee1e9513c54e7789285). The [pinned DFlash2 conversion](https://huggingface.co/eugene-kamenev/Qwen4-35B-A3B-Dflash2-Infernix/tree/6fe4a264fa12f3bf4a6a27c91290e50144fc0ca5) credits the upstream drafter.
-- **License.** The patch and wrappers use [Apache 2.0](LICENSE). Infernix and its GB10 port are upstream work. This repository distributes scripts, the compatibility patch and measurements. Setup fetches weights and CUDA under their upstream terms.
+- **Upstream Engine**: Derived from [**Wallawalla47/Infernix**](https://github.com/Wallawalla47/Infernix) and [**eugene-kamenev/Infernix-dgx-spark-gb10**](https://github.com/eugene-kamenev/Infernix-dgx-spark-gb10), based on [**Neroued/ninfer**](https://github.com/Neroued/ninfer).
+- **Model Artifacts**: [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) via [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4), [eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix](https://huggingface.co/eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix), and [eugene-kamenev/Qwen4-35B-A3B-Dflash2-Infernix](https://huggingface.co/eugene-kamenev/Qwen4-35B-A3B-Dflash2-Infernix). This repository contains **no model weights**.
+- **License**: **Apache License 2.0** ([`LICENSE`](LICENSE)).

@@ -1,0 +1,484 @@
+#include "runtime/engine/scheduler.h"
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <deque>
+#include <iostream>
+#include <memory>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <vector>
+
+namespace {
+
+struct Request {
+    using SequenceHandle = std::uint64_t;
+    enum class Phase { Waiting, Materializing, Prefill, Replay, Decode, Control, Finished };
+
+    struct Budget {
+        std::uint32_t tokens = 8;
+
+        [[nodiscard]] std::uint32_t remaining() const noexcept { return tokens; }
+    };
+
+    struct Output {
+        std::uint32_t model_tokens = 8;
+        std::vector<infernix::TokenId> control;
+
+        [[nodiscard]] std::uint32_t model_token_budget_remaining(std::uint32_t total) const {
+            return std::min(total, model_tokens);
+        }
+
+        [[nodiscard]] std::span<const infernix::TokenId> pending_control_tokens() const {
+            return control;
+        }
+    };
+
+    [[nodiscard]] bool is_decode_ready() const { return phase == Phase::Decode; }
+
+    [[nodiscard]] bool is_control_ready() const { return phase == Phase::Control; }
+
+    [[nodiscard]] bool is_prefilling() const { return phase == Phase::Prefill; }
+
+    [[nodiscard]] bool is_replaying() const { return phase == Phase::Replay; }
+
+    [[nodiscard]] bool is_materializing() const { return phase == Phase::Materializing; }
+
+    [[nodiscard]] bool is_model_finished() const { return phase == Phase::Finished; }
+
+    std::uint64_t id                 = 0;
+    std::uint32_t admission_bypasses = 0;
+    Phase phase                      = Phase::Waiting;
+    bool recovery_pending            = false;
+    std::optional<Budget> budget     = Budget{};
+    std::optional<SequenceHandle> sequence;
+    Output output;
+};
+
+using Scheduler  = infernix::runtime::Scheduler<Request>;
+using RequestPtr = std::shared_ptr<Request>;
+using Slots      = std::array<RequestPtr, infernix::kMaximumConcurrency>;
+
+void require(bool condition, const char* message) {
+    if (!condition) { throw std::runtime_error(message); }
+}
+
+RequestPtr request(std::uint64_t id, Request::Phase phase = Request::Phase::Waiting) {
+    auto value      = std::make_shared<Request>();
+    value->id       = id;
+    value->phase    = phase;
+    value->sequence = id;
+    return value;
+}
+
+void test_fifo_bypass_survives_pressure() {
+    Scheduler scheduler;
+    const auto head = request(10);
+    std::deque<RequestPtr> fresh{head, request(11), request(12), request(13)};
+
+    // Merely inspecting requests that cannot obtain resources never spends bypass credit.
+    for (int attempt = 0; attempt < 6; ++attempt) {
+        scheduler.begin_admission_scan();
+        const auto candidates = scheduler.fresh_candidates(fresh, 2);
+        for (const auto& candidate : candidates) {
+            scheduler.admission_candidate_checked(candidate->id);
+        }
+        require(!candidates.empty() && candidates.front() == head && candidates.size() <= 3,
+                "fresh scan did not preserve the head and bounded work");
+    }
+    require(head->admission_bypasses == 0 && fresh[1]->admission_bypasses == 0,
+            "failed admission attempts consumed FIFO bypass credit");
+
+    scheduler.admitted(fresh, *fresh[1], 2);
+    fresh.erase(fresh.begin() + 1);
+    require(head->admission_bypasses == 1, "successful younger admission was not charged");
+
+    scheduler.preempted();
+    require(!scheduler.fresh_candidates(fresh, 2).empty(),
+            "one paused request blocked spare capacity from fresh work");
+    scheduler.capacity_released();
+    scheduler.restoration_blocked();
+    scheduler.paused_queue_empty();
+    require(head->admission_bypasses == 1, "pressure recovery reset a waiting request's credit");
+
+    scheduler.begin_admission_scan();
+    const auto candidates = scheduler.fresh_candidates(fresh, 2);
+    const auto second     = std::find(candidates.begin(), candidates.end(), fresh[1]);
+    require(second != candidates.end(), "second permitted younger request was not considered");
+    scheduler.admitted(fresh, **second, 2);
+    fresh.erase(fresh.begin() + 1);
+    for (std::uint64_t id = 14; id < 20; ++id) {
+        fresh.push_back(request(id));
+        scheduler.capacity_released();
+        scheduler.begin_admission_scan();
+        const auto blocked = scheduler.fresh_candidates(fresh, 2);
+        require(blocked.size() == 1 && blocked.front() == head,
+                "new arrivals or completion events bypassed an exhausted FIFO head");
+    }
+
+    // Cancelling the blocked head exposes the next request with its own existing credit.
+    fresh.pop_front();
+    scheduler.begin_admission_scan();
+    const auto after_cancel = scheduler.fresh_candidates(fresh, 2);
+    require(after_cancel.size() > 1 && after_cancel.size() <= 3 && after_cancel.front()->id == 13 &&
+                after_cancel.front()->admission_bypasses == 0,
+            "head removal transferred its exhausted credit to the next request");
+}
+
+void test_scan_progress_and_waiter_barrier() {
+    Scheduler scheduler;
+    std::deque<RequestPtr> fresh{request(1), request(2), request(3),
+                                 request(4), request(5), request(6)};
+    std::vector<std::uint64_t> seen;
+    const auto observe = [&](const std::vector<RequestPtr>& candidates) {
+        require(!candidates.empty() && candidates.front() == fresh.front() &&
+                    candidates.size() <= 3,
+                "candidate scan exceeded the head plus bounded younger requests");
+        for (const auto& candidate : candidates) {
+            require(std::find(fresh.begin(), fresh.end(), candidate) != fresh.end(),
+                    "removed request remained a candidate");
+            scheduler.admission_candidate_checked(candidate->id);
+            if (std::find(seen.begin(), seen.end(), candidate->id) == seen.end()) {
+                seen.push_back(candidate->id);
+            }
+        }
+    };
+    scheduler.begin_admission_scan();
+    const auto first = scheduler.fresh_candidates(fresh, 2);
+    observe(first);
+    require(scheduler.admission_scan_pending(),
+            "failed bounded batch abandoned later requests that could fit");
+    const auto next = scheduler.fresh_candidates(fresh, 2);
+    require(
+        next.size() == 3 && next[1]->id == 4 && next[2]->id == 5,
+        "a later fitting request required another arrival or resident completion to be checked");
+    observe(next);
+
+    // Remove the last examined ticket and add an arrival. The next event must preserve
+    // cursor progress rather than restart indefinitely at the first failed requests.
+    std::erase(fresh, next.back());
+    fresh.push_back(request(7));
+    scheduler.begin_admission_scan();
+    const auto after_change = scheduler.fresh_candidates(fresh, 2);
+    require(after_change.size() == 3 && after_change[1]->id == 6 && after_change[2]->id == 7,
+            "queue changes reset the stable-ticket admission cursor");
+    observe(after_change);
+    for (std::size_t attempt = 0; scheduler.admission_scan_pending() && attempt < fresh.size();
+         ++attempt) {
+        observe(scheduler.fresh_candidates(fresh, 2));
+    }
+    require(!scheduler.admission_scan_pending(), "a complete admission pass kept retrying");
+    require(scheduler.fresh_candidates(fresh, 2).empty(),
+            "ordinary decode restarted a failed admission pass");
+    for (const auto& pending : fresh) {
+        require(std::find(seen.begin(), seen.end(), pending->id) != seen.end(),
+                "failed leading candidates starved a later admission attempt");
+        require(pending->admission_bypasses == 0, "candidate scanning spent admission credit");
+    }
+
+    // A skipped waiter retains its own limit even while an older request is still ahead of it.
+    fresh[1]->admission_bypasses = 2;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        scheduler.begin_admission_scan();
+        const auto candidates = scheduler.fresh_candidates(fresh, 2);
+        require(candidates.size() == 2 && candidates[1] == fresh[1],
+                "rotating scan crossed an exhausted non-head waiter");
+        observe(candidates);
+        require(!scheduler.admission_scan_pending(),
+                "blocked younger requests kept the scan awake behind a FIFO barrier");
+    }
+}
+
+void test_scan_keeps_unexamined_candidates() {
+    Scheduler scheduler;
+    std::deque<RequestPtr> fresh{request(1), request(2), request(3), request(4)};
+    scheduler.begin_admission_scan();
+    const auto first = scheduler.fresh_candidates(fresh, 2);
+    require(first.size() == 3, "admission did not expose a bounded candidate batch");
+    scheduler.admission_candidate_checked(first[0]->id);
+    scheduler.admission_candidate_checked(first[1]->id);
+    scheduler.admitted(fresh, *first[1], 2);
+    std::erase(fresh, first[1]);
+    // Admission returns early, so the last returned candidate has not actually been inspected.
+    const auto continued = scheduler.fresh_candidates(fresh, 2);
+    require(continued.size() == 3 && continued[1]->id == 3 && continued[2]->id == 4,
+            "successful admission discarded candidates that had never been checked");
+    for (const auto& candidate : continued) {
+        scheduler.admission_candidate_checked(candidate->id);
+    }
+    require(!scheduler.admission_scan_pending(),
+            "completed candidate checks did not retire the pass");
+    scheduler.begin_admission_scan();
+    require(!scheduler.fresh_candidates(fresh, 2).empty(),
+            "a later capacity event did not retry a previously failed request");
+}
+
+void test_admission_charges_by_arrival_not_queue_position() {
+    // The worker assigns identities with the queue position, but an admission charges by arrival (id),
+    // not by the place a request happens to hold in the queue.
+    Scheduler scheduler;
+    std::deque<RequestPtr> fresh{request(3), request(1), request(2)};
+    scheduler.admitted(fresh, *fresh.front(), 2);
+    require(fresh[0]->admission_bypasses == 0, "an admitted request charged itself");
+    require(fresh[1]->admission_bypasses == 1 && fresh[2]->admission_bypasses == 1,
+            "an admission charged by queue position, not by arrival");
+}
+
+void test_scan_holds_the_oldest_spent_arrival() {
+    // Arrival 2 has spent its allowance while it waits behind the head: the scan tries it first and
+    // nothing that arrived after it is a charged candidate.
+    Scheduler scheduler;
+    std::deque<RequestPtr> fresh{request(1), request(4), request(2), request(3)};
+    fresh[2]->admission_bypasses = 2;
+    scheduler.begin_admission_scan();
+    const auto candidates = scheduler.fresh_candidates(fresh, 2);
+    require(candidates.size() == 2 && candidates[0]->id == 1 && candidates[1]->id == 2,
+            "the scan did not try the spent request right after the head");
+    require(std::none_of(candidates.begin(), candidates.end(),
+                         [](const auto& request) { return request->id == 3 || request->id == 4; }),
+            "the scan offered a request that arrived after the spent one");
+}
+
+void test_an_admission_never_passes_a_spent_request() {
+    Scheduler scheduler;
+    std::deque<RequestPtr> fresh{request(1), request(3)};
+    fresh[0]->admission_bypasses = 2;
+    require(!Scheduler::passes_spent(fresh, *fresh[0], 2), "the spent request was barred by itself");
+    require(Scheduler::passes_spent(fresh, *fresh[1], 2),
+            "a later admission did not see the spent request ahead of it");
+    bool threw = false;
+    try {
+        scheduler.admitted(fresh, *fresh[1], 2);
+    } catch (const std::logic_error&) { threw = true; }
+    require(threw, "a charged admission passed a spent request");
+    require(fresh[0]->admission_bypasses == 2, "a refused admission charged the spent request again");
+}
+
+void test_pressure_victims_and_first_unit() {
+    Scheduler scheduler;
+    Slots slots{};
+    slots[0] = request(30, Request::Phase::Decode);
+    slots[1] = request(10, Request::Phase::Decode);
+    slots[2] = request(40, Request::Phase::Decode);
+    slots[3] = request(20, Request::Phase::Decode);
+
+    require(scheduler.youngest_victim(slots, 4) == 2,
+            "victim selection followed lane order instead of request age");
+    // Releasing this request may free no physical page because another request shares them.
+    // There is deliberately no synthetic capacity credit: continue with the remaining members.
+    slots[2].reset();
+    require(scheduler.youngest_victim(slots, 4) == 0,
+            "zero page recovery prevented the next younger victim from being selected");
+    slots[0].reset();
+    require(scheduler.youngest_victim(slots, 4) == 3,
+            "victim reduction did not preserve the oldest request");
+    slots[3].reset();
+    require(!scheduler.youngest_victim(slots, 4), "the last and oldest resident was preempted");
+
+    slots[0]                   = request(30, Request::Phase::Decode);
+    slots[0]->recovery_pending = true;
+    slots[2]                   = request(40, Request::Phase::Materializing);
+    slots[3]                   = request(20, Request::Phase::Decode);
+    require(scheduler.youngest_victim(slots, 4) == 3,
+            "restoration destination or unserved first unit was chosen as a victim");
+    slots[3].reset();
+    require(!scheduler.youngest_victim(slots, 4),
+            "first-unit protection displaced the oldest resident");
+    slots[0]->recovery_pending = false;
+    require(scheduler.youngest_victim(slots, 4) == 0,
+            "a served resumed request remained permanently unpreemptible");
+    slots[0].reset();
+    slots[2].reset();
+    require(scheduler.youngest_victim(slots, 4, 5) == 1,
+            "an older paused request could not reclaim its lane from the last younger borrower");
+    require(!scheduler.youngest_victim(slots, 4, 15),
+            "a paused request displaced an older resident");
+    slots[1]->recovery_pending = true;
+    require(!scheduler.youngest_victim(slots, 4, 5),
+            "another request preempted the protected complete recovery");
+}
+
+void test_restore_events() {
+    Scheduler scheduler;
+    scheduler.preempted();
+    require(!scheduler.should_restore(true, false),
+            "preemption immediately reopened the same failed resident set");
+
+    Slots slots{};
+    slots[0] = request(1, Request::Phase::Decode);
+    (void)scheduler.build_round_membership(slots, 1);
+    require(!scheduler.should_restore(true, false),
+            "ordinary work without a permanent capacity event triggered restoration");
+    scheduler.capacity_released();
+    require(scheduler.should_restore(true, false) && !scheduler.should_restore(false, false),
+            "permanent capacity event did not wake a paused request");
+    scheduler.restoration_blocked();
+    require(!scheduler.should_restore(true, false), "failed restore retried without a new event");
+    require(scheduler.should_restore(true, true), "empty residents failed to wake paused work");
+    scheduler.paused_queue_empty();
+    require(!scheduler.should_restore(true, false),
+            "drained paused queue kept a stale restoration event");
+}
+
+void test_prefill_replay_round_robin() {
+    Scheduler scheduler;
+    Slots slots{};
+    slots[0] = request(1, Request::Phase::Decode);
+    slots[1] = request(2, Request::Phase::Prefill);
+    slots[2] = request(3, Request::Phase::Replay);
+    slots[3] = request(4, Request::Phase::Prefill);
+    for (const std::uint32_t expected : {1U, 2U, 3U, 1U}) {
+        const auto lane = scheduler.next_prefill(slots, 4);
+        require(lane == expected, "prefill and replay did not receive rotating execution units");
+        scheduler.prefill_executed(*lane, 4);
+    }
+    slots[1]->phase = Request::Phase::Decode;
+    slots[3]->phase = Request::Phase::Finished;
+    require(scheduler.next_prefill(slots, 4) == 2, "replay lost its turn to unready members");
+    scheduler.prefill_executed(2, 4);
+    slots[2]->phase = Request::Phase::Decode;
+    require(!scheduler.next_prefill(slots, 4), "unready prefill member was scheduled");
+}
+
+void test_decode_and_control_membership() {
+    Scheduler scheduler;
+    Slots slots{};
+    slots[0]                      = request(1, Request::Phase::Decode);
+    slots[0]->budget->tokens      = 11;
+    slots[0]->output.model_tokens = 3;
+    slots[2]                      = request(2, Request::Phase::Decode);
+    slots[2]->recovery_pending    = true;
+    slots[3]                      = request(3, Request::Phase::Prefill);
+    const auto round              = scheduler.build_round_membership(slots, 4);
+    require(round.size == 2 && round.lanes[0] == 0 && round.lanes[1] == 2 &&
+                round.sequences[0] == 1 && round.sequences[1] == 2 &&
+                round.budgets[0].generated_tokens_remaining == 3 &&
+                round.budgets[1].generated_tokens_remaining == 1,
+            "compact decode lost output limits or first-unit limits, or took a prefill lane");
+
+    slots[0]->phase          = Request::Phase::Control;
+    slots[0]->output.control = {7, 8, 9};
+    slots[2]->phase          = Request::Phase::Control;
+    slots[2]->output.control = {10, 11, 12};
+    const auto control       = scheduler.build_control_membership(slots, 4);
+    require(control.size == 2 && control.row_stride == 3 &&
+                control.tokens == std::vector<infernix::TokenId>({7, 8, 9, 10, 11, 12}) &&
+                control.sequences[0] == 1 && control.sequences[1] == 2,
+            "compact control membership changed committed control spans or request order");
+}
+
+// The Engine's cycle: one Control/Decode batch, then the prefill turn unless the share yields it.
+// Returns the decode batches each prefill unit was followed by before the next unit ran.
+std::vector<int> decode_batches_between_units(Scheduler& scheduler, std::uint64_t unit_ns,
+                                              std::uint64_t batch_ns, int units,
+                                              std::uint32_t prompt_tokens, std::uint32_t chunk) {
+    std::vector<int> batches;
+    std::uint32_t remaining = prompt_tokens;
+    int since_unit          = 0;
+    for (int cycle = 0; cycle < 100000 && static_cast<int>(batches.size()) < units; ++cycle) {
+        scheduler.decode_work_finished(batch_ns);
+        ++since_unit;
+        if (scheduler.prefill_yields()) { continue; }
+        if (cycle != 0) { batches.push_back(since_unit); }
+        since_unit = 0;
+        remaining -= std::min(remaining, chunk);
+        scheduler.prefill_unit_finished(unit_ns, remaining == 0, remaining, true);
+        if (remaining == 0) { remaining = prompt_tokens; }
+    }
+    return batches;
+}
+
+void test_decode_share() {
+    constexpr std::uint64_t kUnit  = 2'000'000'000; // a 2 s prefill unit
+    constexpr std::uint64_t kBatch = 10'000'000;    // a 10 ms decode round
+    {
+        // Share 0 is the unchanged one batch per unit.
+        Scheduler scheduler;
+        const auto batches = decode_batches_between_units(scheduler, kUnit, kBatch, 8, 1U << 20, 16384);
+        require(std::all_of(batches.begin(), batches.end(), [](int n) { return n == 1; }) &&
+                    scheduler.decode_share_yields() == 0,
+                "share 0 changed the one-batch-per-unit alternation");
+    }
+    {
+        // Share 0.5: 1 s of decode after each 2 s unit (the next cycle's batch included).
+        Scheduler scheduler;
+        scheduler.set_decode_share({.share = 0.5, .min_remaining_tokens = 0});
+        const auto batches = decode_batches_between_units(scheduler, kUnit, kBatch, 8, 1U << 20, 16384);
+        require(batches.size() == 8 &&
+                    std::all_of(batches.begin(), batches.end(), [](int n) { return n == 100; }),
+                "share 0.5 did not buy share * unit wall time of decode per unit");
+    }
+    {
+        // Overshoot is carried: 7 ms rounds against a 1 s share average 1 s per unit.
+        Scheduler scheduler;
+        scheduler.set_decode_share({.share = 0.5, .min_remaining_tokens = 0});
+        const auto batches = decode_batches_between_units(scheduler, kUnit, 7'000'000, 50, 1U << 30, 16384);
+        long total = 0;
+        for (const int n : batches) {
+            require(n == 142 || n == 143, "a unit's decode exceeded its share by more than one batch");
+            total += n;
+        }
+        const double seconds = static_cast<double>(total) * 0.007;
+        require(seconds > 0.99 * 50 && seconds < 1.01 * 50, "carried overshoot drifted from the share");
+    }
+    {
+        // The last unit earns nothing: a 2-chunk prompt yields only after its first unit.
+        Scheduler scheduler;
+        scheduler.set_decode_share({.share = 1.0, .min_remaining_tokens = 0});
+        scheduler.prefill_unit_finished(kUnit, true, 0, true);
+        require(!scheduler.prefill_yields(), "a prompt's last unit bought decode time");
+        // No other lane waiting to decode: nothing to yield to.
+        scheduler.prefill_unit_finished(kUnit, false, 16384, false);
+        require(!scheduler.prefill_yields(), "prefill yielded with no lane waiting to decode");
+        // A cycle without Control/Decode work ends the share (the waiting lane left).
+        scheduler.prefill_unit_finished(kUnit, false, 16384, true);
+        scheduler.decode_work_finished(kBatch);
+        require(scheduler.prefill_yields(), "share 1 did not yield after a non-last unit");
+        scheduler.decode_work_absent();
+        require(!scheduler.prefill_yields(), "the share outlived the decode work it was owed to");
+    }
+    {
+        // Length-aware: only a prompt with at least min_remaining_tokens left yields.
+        Scheduler scheduler;
+        scheduler.set_decode_share({.share = 0.5, .min_remaining_tokens = 32768});
+        scheduler.prefill_unit_finished(kUnit, false, 16384, true);
+        scheduler.decode_work_finished(kBatch);
+        require(!scheduler.prefill_yields(), "a short remainder yielded below the threshold");
+        scheduler.prefill_unit_finished(kUnit, false, 32768, true);
+        scheduler.decode_work_finished(kBatch);
+        require(scheduler.prefill_yields(), "a long remainder did not yield at the threshold");
+    }
+    {
+        Scheduler scheduler;
+        bool rejected = false;
+        try {
+            scheduler.set_decode_share({.share = 1.5, .min_remaining_tokens = 0});
+        } catch (const std::invalid_argument&) { rejected = true; }
+        require(rejected && scheduler.decode_share().share == 0.0, "a share above 1 was accepted");
+    }
+}
+
+} // namespace
+
+int main() {
+    try {
+        test_fifo_bypass_survives_pressure();
+        test_scan_progress_and_waiter_barrier();
+        test_scan_keeps_unexamined_candidates();
+        test_admission_charges_by_arrival_not_queue_position();
+        test_scan_holds_the_oldest_spent_arrival();
+        test_an_admission_never_passes_a_spent_request();
+        test_pressure_victims_and_first_unit();
+        test_restore_events();
+        test_prefill_replay_round_robin();
+        test_decode_and_control_membership();
+        test_decode_share();
+        std::cout << "ok\n";
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "FAIL: " << error.what() << '\n';
+        return 1;
+    }
+}
