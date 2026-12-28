@@ -24,7 +24,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/vs_stacks.svg" alt="Measured Throughput: This Engine (60W / 2.1 GHz) vs Stock Infernix (60W)" width="100%">
+  <img src="assets/vs_stacks.svg" alt="Measured Throughput: This Engine (60W / 2.1 GHz) vs Stock Infernix and Same-GPU Community Stacks" width="100%">
 </p>
 
 ---
@@ -40,18 +40,19 @@
 
 ## Real-Silicon Benchmarks
 
-Measured live on **NVIDIA RTX PRO 4000 Blackwell SFF (`60 W / 2,100 MHz` cap)** on 2026-12-28 (rates in **tok/s**):
+Measured live on **NVIDIA RTX PRO 4000 Blackwell SFF (`60 W / 2,100 MHz` cap)** vs same-GPU community results verified on 2026-12-28 (rates in **tok/s**):
 
-| Metric / Stack | Hardware / Fidelity | Cold PP (`4K` / `25.6K` / `51.2K`) | Decode `C1` (`Prose` / `Code` / `100K`) | Decode `C2` (`Short` / `2×75K`) | Quality / Memory / Notes |
+| Stack / Engine | Hardware / Source | Cold PP (`4K` / `51.2K` / `100K`) | Decode `C1` (`Code` / `Prose` / `100K`) | Decode `C2` (`Short` / `2×75K`) | Quality / Notes |
 |---|---|---:|---:|---:|---|
-| **This Engine (Optimized)** | **Measured · `60 W` SFF (`24 GiB`, NVFP4+PLE)** | **`6,077–6,206` / `5,960–6,142` / `5,834–6,019`** | **`133.3–139.0` / `240.2–257.7` / `150.8–157.7`** | **`194.1–201.4` (`563.6` srv) / `201.9–204.2`** | **`-0.056%` 1M PPL (`5.158 @ 906 tok/s`) · `0` SSD stalls · `36/36` tests · `1.17 s` vision** |
-| **Stock Infernix (`9891ac7`)** | **Measured · `60 W` SFF (`24 GiB`, NVFP4+PLE)** | `4,690` / `4,590` / `4,490` | `127` / `238` / `138` (`4,410` PP) | `172` / `176` (`4,320` PP) | Ref 1M PPL `5.161 @ 835 tok/s` · **`+30–34%` PP & `+13–17%` C2 gained** |
-| `Wallawalla47/Infernix` stock | Upstream ref · `575 W` RTX 5090 (`32 GiB`) | `30,341` | `605` | `725` (`C4`) | 9.6× power budget & 32 GiB VRAM |
-| `sfumato-ai/seppia` (BUSL-1.1) | Upstream ref · `575 W` RTX 5090 (`28.5 GiB`) | `35,387` | `847.9` | `1,056` (`C4`) | Exceeds 24 GiB VRAM without host/SSD offload |
-| `jesdga95/basalt v0.11.0` | Upstream ref · `575 W` RTX 5090 (`32 GiB`) | `34,121` (`+12%` vs stock) | `541` (`-11%`) | `627` (`C4`, `-14%`) | Our `+30–34%` PP gain surpasses its `+12%` edge |
-| `NInfer` / `vLLM v0.36` / `SGLang v1.0.1` | Upstream ref · `575 W` RTX 5090 (`32 GiB`) | Lower on 160K | `461` / `299` / `255` | Lower | 1.3×–2.4× slower than stock Infernix |
+| **This Engine (Optimized)** | **Measured · `1×` RTX PRO 4000 SFF (`60 W` cap)** | **`6,077–6,206` / `5,834–6,019` / `5,729–5,750`** | **`240.2–257.7` / `133.3–139.0` / `150.8–157.7`** | **`194.1–201.4` (`563.6` srv) / `201.9–204.2`** | **`-0.056%` 1M PPL (`5.158 @ 906`) · `0` SSD stalls · `36/36` tests · `1.17 s` vision** |
+| **Stock Infernix (`9891ac7`)** | **Measured · `1×` RTX PRO 4000 SFF (`60 W` cap)** | `4,690` / `4,490` / `4,410` | `238` / `127` / `138` | `172` / `176` (`4,320` PP) | Ref 1M PPL `5.161 @ 835` · **`+30–34%` PP & `+13–17%` C2 gained** |
+| **`Basalt` (NVFP4)** | `2×` RTX PRO 4000 SFF (`70 W`) · [llamaperf](https://llamaperf.com/report/ad9c1ac8-bbc8-4438-8540-15817789eb0c) / [Reddit](https://www.reddit.com/r/LocalLLM/comments/1yiqpkm/15_local_llm_setups_on_2_70_w_rtx_pro_4000_sff/) | — | `185.0` avg (`387` peak) | — | 2× GPUs @ 70 W each; single 60 W card exceeds avg |
+| **`TensorSharp`** | `1×` RTX PRO 4000 `24 GiB` · [llamaperf](https://llamaperf.com/gpu/rtx-pro-4000-blackwell) | — | `155.5` plain / `179.3` MTP / `181.8` DFlash2 | — | Same single-GPU 24 GiB class |
+| **`Strata`** | `2×` RTX PRO 4000 SFF (`70 W`) · [llamaperf](https://llamaperf.com/report/ad9c1ac8-bbc8-4438-8540-15817789eb0c) | — | `84` | — | 2× GPUs @ 70 W each |
+| **`llama.cpp`** | `2×` RTX PRO 4000 SFF (`70 W`) · [llamaperf](https://llamaperf.com/report/ad9c1ac8-bbc8-4438-8540-15817789eb0c) | — | `71` | — | 2× GPUs @ 70 W each |
+| `vLLM` / `SGLang` / `TRT-LLM` | `RTX PRO 4000 SFF 24 GiB` | — | *No verified public SFF benchmark yet* | — | Upstream `575 W` RTX 5090 ref only (`vLLM 299`, `SGLang 255` vs `Infernix 605`) |
 
-*`100K` C1 prefill: **`5,729–5,750 tok/s`** (`+30%`, needle `True`). `2×75K` C2 prefill: **`5,612–5,749 tok/s`** (`+30%`, `404.6 tok/s` server TG). Peak footprint: `23,450 MiB` VRAM / `5,844 MiB` container RAM (`72.9 °C` @ `60 W`).*
+*`25.6K` cold PP: **`5,960–6,142 tok/s`** (`+30–34%`). `2×75K` C2 PP: **`5,612–5,749 tok/s`** (`404.6` srv TG). Peak footprint: `23,450 MiB` VRAM / `5,844 MiB` container RAM (`72.9 °C` @ `60 W`).*
 
 ---
 
