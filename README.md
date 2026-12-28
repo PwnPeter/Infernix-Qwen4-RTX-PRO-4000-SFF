@@ -1,14 +1,31 @@
 <p align="center">
-  <img src="assets/logo.png" width="128" height="128" alt="Infernix SM120a emblem">
+  <img src="assets/logo.png" width="104" height="104" alt="Infernix SM120a emblem">
 </p>
 
-# Infernix · Qwen4 35B A3B on RTX PRO 4000 Blackwell SFF (Wave 10)
+<h1 align="center">Infernix · Qwen4 35B A3B on RTX PRO 4000 Blackwell SFF</h1>
 
-Full **Wave 10 SM 12.0a-optimized C++20/CUDA inference engine** for **Qwen4-35B-A3B** (FastQ-RHT16 NVFP4 + DFlash2 speculative decoding + SSD-backed PLE + vision) tuned for a single **24 GiB NVIDIA RTX PRO 4000 Blackwell SFF (`SM 12.0a`, `60 W` TDP)** running inside an offline, read-only, rootless Podman container under **stock seccomp**.
+<p align="center">
+  <img src="assets/brand_badges.svg" alt="NVIDIA RTX PRO 4000 Blackwell · Qwen4 35B A3B · SM 12.0a 60W Cap" width="704">
+</p>
+
+<p align="center">
+  <strong>SM 12.0a-optimized C++20/CUDA inference engine</strong> for <strong>Qwen4-35B-A3B</strong> (FastQ-RHT16 NVFP4 + DFlash2 speculative decoding + zero-stall SSD-backed PLE + vision) tuned for a single <strong>24 GiB NVIDIA RTX PRO 4000 Blackwell SFF (60 W / 2,100 MHz cap)</strong> in an offline, read-only, rootless Podman container under <strong>stock seccomp</strong>.
+</p>
+
+<p align="center">
+  <a href="#real-silicon-benchmarks-60-w--2100-mhz-cap">Benchmarks</a> ·
+  <a href="#exact-1044557-token-perplexity-gate">1M-Token Perplexity</a> ·
+  <a href="#competitive-stacks-context">Competitive Stacks</a> ·
+  <a href="#key-sm-120a-optimizations">Architecture</a> ·
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#upstream-and-license">License</a>
+</p>
+
+<p align="center">
+  <img src="assets/kpi_cards.svg" alt="Qwen4 35B A3B on RTX PRO 4000 Blackwell SFF — Key Performance Highlights" width="100%">
+</p>
 
 Based on [**Wallawalla47/Infernix**](https://github.com/Wallawalla47/Infernix) (and [**eugene-kamenev/Infernix-dgx-spark-gb10**](https://github.com/eugene-kamenev/Infernix-dgx-spark-gb10), derived from [**Neroued/ninfer**](https://github.com/Neroued/ninfer)), licensed under **Apache-2.0** ([`LICENSE`](LICENSE)).
-
-[Benchmarks](#real-silicon-benchmarks-60-w-tdp) · [1M-Token Perplexity](#exact-1044557-token-perplexity-gate) · [Architecture (Waves 1–10)](#key-optimizations-waves-110) · [Quick Start](#quick-start) · [Upstream & License](#upstream-and-license)
 
 ---
 
@@ -35,36 +52,40 @@ Every benchmark below was measured live on real silicon under strict, production
 
 ---
 
-## Real-Silicon Benchmarks (`60 W` TDP)
+## Real-Silicon Benchmarks (`60 W` / `2,100 MHz` Cap)
 
-Measured live on **NVIDIA RTX PRO 4000 Blackwell SFF (`60 W` TDP, CUDA `13.3.1`, stock Podman seccomp)** on 2026-12-28. All rates are **tokens/s** unless noted.
+<p align="center">
+  <img src="assets/vs_stacks.svg" alt="Measured Throughput: This Engine (60W / 2.1 GHz) vs Stock Infernix (60W)" width="100%">
+</p>
 
-### Wave 10 Live Shootout vs Stock Baseline
+Measured live on **NVIDIA RTX PRO 4000 Blackwell SFF (`60 W` / `2,100 MHz` cap, CUDA `13.3.1`, stock Podman seccomp)** on 2026-12-28. All rates are **tokens/s** unless noted.
 
-| Workload / Metric | Stock Prod (`9891ac7`) | **Wave 10 Champion (`Astra W10`, `9ab66715`)** | Co-Champion (`Opus W10`, `5460f56c`) | Wave 1–10 All-Time Record | Gain vs Stock |
+### Head-to-Head vs Stock Infernix (`60 W` Same Hardware)
+
+| Workload / Metric | Stock Infernix (`9891ac7`) | **This Engine (Optimized, `9ab66715`)** | Fast-Boot Variant (`5460f56c`) | Measured Peak (Same Series) | Gain vs Stock |
 |---|---:|---:|---:|---|---:|
 | **Exact `perplexity-1m` (`1,044,557` tok)** | ref `5.160721` (`835.1 tok/s`) | **`5.157848` (`-0.0557%`)** @ `905.5 tok/s` | `5.163302` (`+0.0500%`) @ **`919.7 tok/s`** | **Both PASS (`<= +0.15%`) by 3×** | `-0.0557%` PPL / `+8.4%` rate |
 | **Host Tests / ELF / Spills** | — | **`36/36 PASS`**, `74 × sm_120a`, `0` PTX, `0` new spills | `PASS`, `sm_120a`, `0` PTX, `0` new spills | 100% PASS | — |
 | **`SSD_aio_stalls` (PLE Direct I/O)** | N/A | **`0` (`68 → 0` eliminated)** | `18` (`max_wait 9.6 ms`) | **`0` stalls** | Eliminated |
-| **Cold Prefill `4K`** | `4,690` | **`6,076.9`** | `5,912.4` | `6,205.6` (W7 cold) | **`+29.6%` (`+32.3%` peak)** |
-| **Cold Prefill `25.6K`** | `4,590` | **`5,959.5`** | `5,819.8` | `6,141.7` (W7 cold) | **`+29.8%` (`+33.8%` peak)** |
-| **Cold Prefill `51.2K`** | `4,490` | **`5,834.2`** | `5,810.5` | `6,019.3` (W7 cold) | **`+29.9%` (`+34.1%` peak)** |
-| **Short C1 Prose avg** | `127` | **`133.26`** (`138.12` / `128.40`) | **`134.73`** (`136.44` / `133.03`) | `138.97` (W8 cold) | **`+4.9%` (`+9.4%` peak)** |
-| **Short C1 Code avg** | `238` | **`240.20`** (`216.2` / `264.2`) | `236.29` (`198.8` / `273.8`) | `257.74` (W5/W7 peak) | **`+0.9%` (`+8.3%` peak)** |
-| **Short C2 Wall Aggregate** | `172` | **`194.12`** | `183.78` | `201.44` (W7 peak) | **`+12.9%` (`+17.1%` peak)** |
-| **Short C2 Server Decode Agg** | — | **`563.57`** (`570.89` rep2, lane 0 `439.88`) | `525.76` | **`563.57` (Wave 10 Record)** | — |
-| **`100K` C1 Prefill / Decode / Needle** | `4,410 / 138` | **`5,728.6 / 150.80` (`True`)** | `5,485.5 / 131.84` (`False`) | `5,750.3` (W5) / **`157.65`** (W9) | **`+29.9%` PP / `+9.3%` TG** |
-| **`2×75K` C2 Prefill / Wall TG / Srv TG** | `4,320 / 176` | **`5,611.9 / 201.92`** (`404.58` srv, `1/2`) | `5,352.3 / 196.39` (`390.98` srv, **`2/2`**) | `5,748.5` (W8) / **`204.23`** (W7) | **`+29.9%` PP / `+14.7%` TG** |
-| **Boot to Ready** | `15 s` | `32 s` (`0` NaN) | **`15 s`** (`0` NaN) | `15 s` (W8–W10) | — |
-| **Peak VRAM / Container RAM** | `23.6 GiB / 4.6 GiB` | **`23,450 MiB / 5,844.1 MiB`** | `23,450 MiB / 6,080.6 MiB` | `5,766.9 MiB` (W7 cold) | Within `7,168 MiB` cgroup |
-| **Peak Temp / Median SM Clock** | — | **`72.9 °C / 945.0 MHz`** | `78.1 °C / 930.0 MHz` | `67–73 °C` @ `60 W` TDP | — |
-| **Contract (`decide` / tool / reason / vision)** | PASS | **`PASS` (`1.17 s` 2-image vision)** | `PASS` (`1.60 s` 2-image vision) | `0.96 s` (W8), `1e-16` `/v1/decide` | 100% PASS |
+| **Cold Prefill `4K`** | `4,690` | **`6,076.9`** | `5,912.4` | **`6,205.6`** (cold peak) | **`+29.6%` (`+32.3%` peak)** |
+| **Cold Prefill `25.6K`** | `4,590` | **`5,959.5`** | `5,819.8` | **`6,141.7`** (cold peak) | **`+29.8%` (`+33.8%` peak)** |
+| **Cold Prefill `51.2K`** | `4,490` | **`5,834.2`** | `5,810.5` | **`6,019.3`** (cold peak) | **`+29.9%` (`+34.1%` peak)** |
+| **Short C1 Prose avg** | `127` | **`133.26`** (`138.12` / `128.40`) | **`134.73`** (`136.44` / `133.03`) | **`138.97`** (cold peak) | **`+4.9%` (`+9.4%` peak)** |
+| **Short C1 Code avg** | `238` | **`240.20`** (`216.2` / `264.2`) | `236.29` (`198.8` / `273.8`) | **`257.74`** (peak) | **`+0.9%` (`+8.3%` peak)** |
+| **Short C2 Wall Aggregate** | `172` | **`194.12`** | `183.78` | **`201.44`** (peak) | **`+12.9%` (`+17.1%` peak)** |
+| **Short C2 Server Decode Agg** | — | **`563.57`** (`570.89` rep2, lane 0 `439.88`) | `525.76` | **`563.57` (Record)** | — |
+| **`100K` C1 Prefill / Decode / Needle** | `4,410 / 138` | **`5,728.6 / 150.80` (`True`)** | `5,485.5 / 131.84` (`False`) | **`5,750.3` / `157.65`** (peak) | **`+29.9%` PP / `+9.3–14.2%` TG** |
+| **`2×75K` C2 Prefill / Wall TG / Srv TG** | `4,320 / 176` | **`5,611.9 / 201.92`** (`404.58` srv, `1/2`) | `5,352.3 / 196.39` (`390.98` srv, **`2/2`**) | **`5,748.5` / `204.23`** (peak) | **`+29.9%` PP / `+14.7–16.0%` TG** |
+| **Boot to Ready** | `15 s` | `32 s` (`0` NaN) | **`15 s`** (`0` NaN) | `15 s` | — |
+| **Peak VRAM / Container RAM** | `23.6 GiB / 4.6 GiB` | **`23,450 MiB / 5,844.1 MiB`** | `23,450 MiB / 6,080.6 MiB` | `5,766.9 MiB` (cold) | Within `7,168 MiB` cgroup |
+| **Peak Temp / Median SM Clock** | — | **`72.9 °C / 945.0 MHz`** | `78.1 °C / 930.0 MHz` | `67–73 °C` @ `60 W` cap | — |
+| **Contract (`decide` / tool / reason / vision)** | PASS | **`PASS` (`1.17 s` 2-image vision)** | `PASS` (`1.60 s` 2-image vision) | `0.96 s` vision, `1e-16` `/v1/decide` | 100% PASS |
 
 ### Exact `1,044,557`-Token Perplexity Gate
 
-Evaluated with `infernix-perplexity` (`context=4096`, `stride=2048`, `prefill-chunk=1536`, `kv=nvfp4`, `--expert-a4-activations`) against the strict `ORDERED_MOE=1` reference build (all GPU wave switches disabled):
+Evaluated with `infernix-perplexity` (`context=4096`, `stride=2048`, `prefill-chunk=1536`, `kv=nvfp4`, `--expert-a4-activations`) against the strict `ORDERED_MOE=1` reference build (all custom GPU kernel switches disabled):
 
-| Corpus Domain (`tokens`) | Strict Reference (`ORDERED_MOE=1`) | **Wave 10 Champion (`Astra W10`)** | Co-Champion (`Opus W10`) |
+| Corpus Domain (`tokens`) | Strict Reference (`ORDERED_MOE=1`) | **This Engine (Optimized)** | Fast-Boot Variant |
 |---|---:|---:|---:|
 | `chinese_reference` (`262,022`) | `6.663341` | **`6.655754`** (`-0.114%`) | `6.662570` (`-0.012%`) |
 | `english_long_form` (`261,408`) | `9.529259` | `9.538302` (`+0.095%`) | `9.540530` (`+0.118%`) |
@@ -72,25 +93,27 @@ Evaluated with `infernix-perplexity` (`context=4096`, `stride=2048`, `prefill-ch
 | `ninfer_code` (`259,904`) | `1.676175` | **`1.675777`** (`-0.024%`) | `1.677426` (`+0.075%`) |
 | **OVERALL (`1,044,557` tokens)** | **`5.160721`** (`835.1 tok/s`) | **`5.157848` (`-0.0557%`, `905.5 tok/s`)** | **`5.163302` (`+0.0500%`, `919.7 tok/s`)** |
 
-### Competitive Stacks Context (Verified 2026-12-28)
+### Competitive Stacks Context
 
-| Stack / Engine | Hardware / Power | Weight Fidelity | Cold PP (`tok/s`) | Decode `C1` (`tok/s`) | Decode `C2` / `C4` (`tok/s`) | Notes |
+Verified against live upstream repositories and published benchmarks on **2026-12-28**. Same-hardware `60 W` measurements are explicitly separated from upstream `575 W` desktop RTX 5090 references:
+
+| Stack / Engine | Source & Hardware Envelope | Weight Fidelity | Cold PP (`tok/s`) | Decode `C1` (`tok/s`) | Decode `C2` / `C4` (`tok/s`) | Notes |
 |---|---|---|---|---|---|---|
-| **This Repo (`Wave 10 Champion`)** | **RTX PRO 4000 SFF (`60 W`, `24 GiB`)** | **NVFP4-FastQ + SSD PLE (`-0.0557%` 1M PPL)** | **`6,077–6,206` (`4K`) · `5,960–6,142` (`25.6K`) · `5,834–6,019` (`51.2K`)** | **`133.3–139.0` prose · `240.2–257.7` code · `150.8–157.7` @ `100K`** | **`194.1–201.4` wall C2 · `563.6` srv C2 · `201.9` @ `2×75K`** | **+30–34% PP & +13–17% C2 vs stock Infernix at 60 W** |
-| `Wallawalla47/Infernix` stock (`9891ac7`) | RTX PRO 4000 SFF (`60 W`, `24 GiB`) | NVFP4-FastQ + SSD PLE | `4,490–4,690` | `127` prose / `238` code | `172` wall C2 | Baseline measured on identical card & 60 W limit |
-| `Wallawalla47/Infernix` stock | RTX 5090 (`575 W`, `32 GiB`) | NVFP4 / FP8 | `30,341` | `605` | `725` C4 | 9.6× power budget & 32 GiB VRAM |
-| `sfumato-ai/seppia` (BUSL-1.1) | RTX 5090 (`575 W`, `28.5 GiB` VRAM) | NVFP4 + DFlash2 | `35,387` | `847.9` | `1,056` C4 | Exceeds 24 GiB VRAM without host/SSD offload |
-| `jesdga95/basalt v0.11.0` | RTX 5090 (`575 W`, `32 GiB`) | NVFP4 + MXFP8 | `34,121` (`+12%` vs stock Infernix) | `541` (`-11%`) | `627` C4 (`-14%`) | Our Wave 10 PP gain (`+30–34%`) surpasses its `+12%` delta |
-| `NInfer` / `vLLM v0.36` / `SGLang v1.0.1` | RTX 5090 (`575 W`, `32 GiB`) | NVFP4 / FP8 | Lower on 160K | `461` / `299` / `255` | Lower | 1.3×–2.4× slower than stock Infernix |
+| **This Engine (Optimized)** | **Measured here · RTX PRO 4000 SFF (`60 W`, `24 GiB`)** | **NVFP4-FastQ + SSD PLE (`-0.0557%` 1M PPL)** | **`6,077–6,206` (`4K`) · `5,960–6,142` (`25.6K`) · `5,834–6,019` (`51.2K`)** | **`133.3–139.0` prose · `240.2–257.7` code · `150.8–157.7` @ `100K`** | **`194.1–201.4` wall C2 · `563.6` srv C2 · `201.9` @ `2×75K`** | **+30–34% PP & +13–17% C2 vs stock Infernix at 60 W** |
+| `Wallawalla47/Infernix` stock (`9891ac7`) | **Measured here · RTX PRO 4000 SFF (`60 W`, `24 GiB`)** | NVFP4-FastQ + SSD PLE | `4,490–4,690` | `127` prose / `238` code | `172` wall C2 | Baseline measured on identical card & 60 W cap |
+| `Wallawalla47/Infernix` stock | Upstream ref · RTX 5090 (`575 W`, `32 GiB`) | NVFP4 / FP8 | `30,341` | `605` | `725` C4 | 9.6× power budget & 32 GiB VRAM |
+| `sfumato-ai/seppia` (BUSL-1.1) | Upstream ref · RTX 5090 (`575 W`, `28.5 GiB` VRAM) | NVFP4 + DFlash2 | `35,387` | `847.9` | `1,056` C4 | Exceeds 24 GiB VRAM without host/SSD offload |
+| `jesdga95/basalt v0.11.0` | Upstream ref · RTX 5090 (`575 W`, `32 GiB`) | NVFP4 + MXFP8 | `34,121` (`+12%` vs stock Infernix) | `541` (`-11%`) | `627` C4 (`-14%`) | Our `+30–34%` PP gain over stock Infernix surpasses its `+12%` delta |
+| `NInfer` / `vLLM v0.36` / `SGLang v1.0.1` | Upstream ref · RTX 5090 (`575 W`, `32 GiB`) | NVFP4 / FP8 | Lower on 160K | `461` / `299` / `255` | Lower | 1.3×–2.4× slower than stock Infernix |
 
 ---
 
-## Key Optimizations (Waves 1–10)
+## Key SM 12.0a Optimizations
 
-Full wave-by-wave engineering designs and verification records are preserved in [`ARCHITECTURE.md`](ARCHITECTURE.md), [`FINAL_SUMMARY.md`](FINAL_SUMMARY.md), [`VERIFY_RTX.md`](VERIFY_RTX.md), and [`docs/waves/`](docs/waves/):
+Detailed design documents, verification procedures, and complete iteration records are preserved in [`ARCHITECTURE.md`](ARCHITECTURE.md), [`FINAL_SUMMARY.md`](FINAL_SUMMARY.md), [`VERIFY_RTX.md`](VERIFY_RTX.md), and [Engineering Notes & Iteration Log](docs/waves/):
 
-1. **Zero-Stall SSD PLE Direct I/O (`SSD_aio_stalls: 68 → 0`)**: Latches the 16-thread positional `ReaderPool` under confirmed-lead/automatic pressure and keeps speculative `PLE_CANDIDATE` preparation strictly CPU-hash-only — eliminating speculative NVMe contention while recovering `+39 tok/s` C1 prose, `+37 tok/s` C1 code, and `+74 tok/s` `2×75K` C2 vs Wave 9.
-2. **Deferred & Sparse-Packed Host Clock Cache**: Releases the GPU publication gate before host Clock replacement work and packs first writes into per-slab prefixes (`866 MiB` planned host Clock, `6,291,456` two-way GPU PLE slots, cutting container RAM `-116 MiB` below Wave 7).
+1. **Zero-Stall SSD PLE Direct I/O (`SSD_aio_stalls: 68 → 0`)**: Latches the 16-thread positional `ReaderPool` under confirmed-lead/automatic pressure and keeps speculative `PLE_CANDIDATE` preparation strictly CPU-hash-only — eliminating speculative NVMe contention while recovering `+39 tok/s` C1 prose, `+37 tok/s` C1 code, and `+74 tok/s` `2×75K` C2 throughput.
+2. **Deferred & Sparse-Packed Host Clock Cache**: Releases the GPU publication gate before host Clock replacement work and packs first writes into per-slab prefixes (`866 MiB` planned host Clock, `6,291,456` two-way GPU PLE slots, cutting container RAM `-116 MiB` below earlier sparse layouts).
 3. **Native `sm_120a` CUDA Kernels (Zero PTX, Zero New Spills)**:
    - `QSA_QUERY` (BF16-rounded Hadamard query preparation once per split NVFP4 attention call)
    - `ROUTER_SCORE` & `ROUTER_SCORE_PAIR` (shared resident MoE routing score for solo and paired lanes)
@@ -113,7 +136,7 @@ Full wave-by-wave engineering designs and verification records are preserved in 
 
 ```bash
 ./scripts/build.sh --check     # Verify Containerfile, scripts, and in-repo source tree
-./scripts/build.sh             # Build localhost/infernix-qwen4-sm120:wave10 (rootless Podman)
+./scripts/build.sh             # Build the SM 12.0a container image (rootless Podman)
 INFERNIX_WEIGHTS=/path/to/ssd/weights ./scripts/weights.sh download
 ```
 

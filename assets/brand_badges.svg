@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 704 46" width="704" height="46" role="img" aria-label="NVIDIA RTX PRO 4000 Blackwell, Qwen4 35B A3B, SM 12.0a 60W Cap Vision">
+  <defs>
+    <linearGradient id="qwenGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#c4b5fd"/>
+      <stop offset="100%" stop-color="#6366f1"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Pill 1: NVIDIA RTX PRO 4000 Blackwell -->
+  <rect x="4" y="4" width="272" height="38" rx="10" fill="#0d1117" stroke="#76B900" stroke-opacity="0.72" stroke-width="1.3"/>
+  <g transform="translate(13, 11)">
+    <rect x="0" y="0" width="24" height="24" rx="6" fill="#122106" stroke="#76B900" stroke-width="1.2"/>
+    <path d="M4.2 12 C6.8 7.4 17.2 7.4 19.8 12 C17.2 16.6 6.8 16.6 4.2 12 Z" fill="none" stroke="#76B900" stroke-width="1.8" stroke-linejoin="round"/>
+    <path d="M7.4 12 C9.2 9.4 14.8 9.4 16.6 12 C14.8 14.6 9.2 14.6 7.4 12 Z" fill="#76B900" fill-opacity="0.32"/>
+    <circle cx="12" cy="12" r="2.4" fill="#a3e635"/>
+  </g>
+  <text x="46" y="27.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" fill="#f0f6fc"><tspan font-weight="700" fill="#a3e635">NVIDIA</tspan><tspan fill="#6e7681"> · </tspan><tspan font-weight="600" fill="#f0f6fc">RTX PRO 4000 Blackwell</tspan></text>
+
+  <!-- Pill 2: Qwen4 35B A3B -->
+  <rect x="288" y="4" width="174" height="38" rx="10" fill="#0d1117" stroke="#818cf8" stroke-opacity="0.72" stroke-width="1.3"/>
+  <g transform="translate(297, 11)">
+    <rect x="0" y="0" width="24" height="24" rx="6" fill="#171430" stroke="#818cf8" stroke-width="1.2"/>
+    <polygon points="12,3.4 14.5,9.5 20.6,12 14.5,14.5 12,20.6 9.5,14.5 3.4,12 9.5,9.5" fill="url(#qwenGrad)"/>
+    <circle cx="12" cy="12" r="2.3" fill="#0d1117"/>
+    <circle cx="12" cy="12" r="1.1" fill="#e0e7ff"/>
+  </g>
+  <text x="330" y="27.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" fill="#f0f6fc"><tspan font-weight="700" fill="#c4b5fd">Qwen4</tspan><tspan fill="#6e7681"> · </tspan><tspan font-weight="600" fill="#f0f6fc">35B A3B</tspan></text>
+
+  <!-- Pill 3: Runtime Profile -->
+  <rect x="474" y="4" width="226" height="38" rx="10" fill="#0d1117" stroke="#30363d" stroke-width="1.3"/>
+  <circle cx="491" cy="23" r="4" fill="#38bdf8"/>
+  <text x="503" y="27.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" fill="#c9d1d9"><tspan font-weight="700" fill="#7dd3fc">SM 12.0a</tspan><tspan fill="#6e7681"> · </tspan><tspan font-weight="500" fill="#c9d1d9">60W Cap · Vision</tspan></text>
+</svg>

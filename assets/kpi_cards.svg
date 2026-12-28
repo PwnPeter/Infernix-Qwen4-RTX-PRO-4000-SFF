@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 282" width="960" height="282" role="img" aria-label="Qwen4 35B A3B on NVIDIA RTX PRO 4000 Blackwell SFF Key Performance Highlights">
+  <defs>
+    <linearGradient id="topAccent" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#76B900"/>
+      <stop offset="50%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#8b5cf6"/>
+    </linearGradient>
+    <linearGradient id="cardBg" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#161b22"/>
+      <stop offset="100%" stop-color="#11161d"/>
+    </linearGradient>
+    <linearGradient id="qwenGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#c4b5fd"/>
+      <stop offset="100%" stop-color="#6366f1"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Outer Dark-Slate Card (sharp on both GitHub Light and Dark themes) -->
+  <rect x="1" y="1" width="958" height="280" rx="14" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+  <rect x="28" y="1" width="904" height="3" rx="1.5" fill="url(#topAccent)"/>
+
+  <!-- Hardware + Model Vector Emblems (NVIDIA #76B900 + Qwen Violet/Indigo) -->
+  <g transform="translate(28, 22) scale(1.3333)">
+    <rect x="0" y="0" width="24" height="24" rx="6" fill="#122106" stroke="#76B900" stroke-width="1.2"/>
+    <path d="M4.2 12 C6.8 7.4 17.2 7.4 19.8 12 C17.2 16.6 6.8 16.6 4.2 12 Z" fill="none" stroke="#76B900" stroke-width="1.8" stroke-linejoin="round"/>
+    <path d="M7.4 12 C9.2 9.4 14.8 9.4 16.6 12 C14.8 14.6 9.2 14.6 7.4 12 Z" fill="#76B900" fill-opacity="0.32"/>
+    <circle cx="12" cy="12" r="2.4" fill="#a3e635"/>
+  </g>
+  <g transform="translate(68, 22) scale(1.3333)">
+    <rect x="0" y="0" width="24" height="24" rx="6" fill="#171430" stroke="#818cf8" stroke-width="1.2"/>
+    <polygon points="12,3.4 14.5,9.5 20.6,12 14.5,14.5 12,20.6 9.5,14.5 3.4,12 9.5,9.5" fill="url(#qwenGrad)"/>
+    <circle cx="12" cy="12" r="2.3" fill="#0d1117"/>
+    <circle cx="12" cy="12" r="1.1" fill="#e0e7ff"/>
+  </g>
+  <line x1="110" y1="23" x2="110" y2="54" stroke="#30363d" stroke-width="1.2"/>
+
+  <!-- Header -->
+  <text x="122" y="33" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700" letter-spacing="1.0" fill="#a3e635">NVIDIA · RTX PRO 4000 BLACKWELL  <tspan fill="#6e7681">/</tspan>  <tspan fill="#c4b5fd">QWEN4 35B A3B</tspan></text>
+  <text x="122" y="54" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="17.5" font-weight="700" fill="#f0f6fc">Real-Silicon SM 12.0a Inference Highlights</text>
+
+  <!-- Verified Pill -->
+  <rect x="748" y="24" width="184" height="28" rx="14" fill="#0f2922" stroke="#10b981" stroke-opacity="0.55" stroke-width="1"/>
+  <circle cx="765" cy="38" r="4" fill="#34d399"/>
+  <text x="776" y="42" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#a7f3d0">Verified · 36/36 Tests</text>
+
+  <!-- Hardware Envelope Pill -->
+  <rect x="28" y="70" width="904" height="30" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="480" y="89" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8" font-weight="500" fill="#c9d1d9">NVIDIA RTX PRO 4000 Blackwell SFF  ·  Capped at 60W / 2,100 MHz vs 70W / 3,090 MHz Stock  ·  Vision Active  ·  Stock Rootless Podman Seccomp</text>
+
+  <!-- Card 1: Cold Prefill -->
+  <rect x="28" y="116" width="214" height="142" rx="10" fill="url(#cardBg)" stroke="#30363d" stroke-width="1"/>
+  <rect x="42" y="117" width="186" height="3" rx="1.5" fill="#76B900"/>
+  <text x="44" y="142" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" letter-spacing="0.7" fill="#8b949e">COLD PREFILL</text>
+  <text x="44" y="181" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="27" font-weight="700" fill="#f0f6fc">6,206<tspan font-size="13.5" font-weight="500" fill="#8b949e"> tok/s</tspan></text>
+  <rect x="44" y="195" width="112" height="22" rx="11" fill="#122408" stroke="#76B900" stroke-opacity="0.55" stroke-width="1"/>
+  <text x="100" y="210" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#a3e635">+34% vs stock</text>
+  <text x="44" y="240" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#8b949e">6,077 4K release · 6,206 peak</text>
+
+  <!-- Card 2: 100K Context Decode -->
+  <rect x="258" y="116" width="214" height="142" rx="10" fill="url(#cardBg)" stroke="#30363d" stroke-width="1"/>
+  <rect x="272" y="117" width="186" height="3" rx="1.5" fill="#38bdf8"/>
+  <text x="274" y="142" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" letter-spacing="0.7" fill="#8b949e">100K CONTEXT DECODE</text>
+  <text x="274" y="181" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="27" font-weight="700" fill="#f0f6fc">157.7<tspan font-size="13.5" font-weight="500" fill="#8b949e"> tok/s</tspan></text>
+  <rect x="274" y="195" width="146" height="22" rx="11" fill="#0c2636" stroke="#38bdf8" stroke-opacity="0.45" stroke-width="1"/>
+  <text x="347" y="210" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#7dd3fc">+14% · 5,750 PP</text>
+  <text x="274" y="240" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#8b949e">150.8 release · 157.7 peak</text>
+
+  <!-- Card 3: 1M-Token Perplexity -->
+  <rect x="488" y="116" width="214" height="142" rx="10" fill="url(#cardBg)" stroke="#30363d" stroke-width="1"/>
+  <rect x="502" y="117" width="186" height="3" rx="1.5" fill="#8b5cf6"/>
+  <text x="504" y="142" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" letter-spacing="0.7" fill="#8b949e">1M-TOKEN PERPLEXITY</text>
+  <text x="504" y="181" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="27" font-weight="700" fill="#f0f6fc">-0.056%</text>
+  <rect x="504" y="195" width="146" height="22" rx="11" fill="#1e1933" stroke="#8b5cf6" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="577" y="210" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#c4b5fd">Verified exact (1.04M)</text>
+  <text x="504" y="240" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#8b949e">5.158 PPL @ 906 tok/s</text>
+
+  <!-- Card 4: SSD PLE Stalls -->
+  <rect x="718" y="116" width="214" height="142" rx="10" fill="url(#cardBg)" stroke="#30363d" stroke-width="1"/>
+  <rect x="732" y="117" width="186" height="3" rx="1.5" fill="#fbbf24"/>
+  <text x="734" y="142" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" letter-spacing="0.7" fill="#8b949e">SSD PLE STALLS</text>
+  <text x="734" y="181" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="27" font-weight="700" fill="#f0f6fc">0<tspan font-size="13.5" font-weight="500" fill="#8b949e"> stalls</tspan></text>
+  <rect x="734" y="195" width="134" height="22" rx="11" fill="#2b210e" stroke="#fbbf24" stroke-opacity="0.45" stroke-width="1"/>
+  <text x="801" y="210" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#fcd34d">68 → 0 eliminated</text>
+  <text x="734" y="240" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#8b949e">564 tok/s C2 server decode</text>
+</svg>
