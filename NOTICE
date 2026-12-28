@@ -1,0 +1,73 @@
+Infernix · Qwen4 35B A3B on RTX PRO 4000 Blackwell SFF
+Copyright (c) 2026 PwnPeter
+
+All custom SM 12.0a CUDA kernels, runtime and SSD PLE optimizations,
+container packaging, benchmarks, visual assets, and documentation in this
+repository are Copyright (c) 2026 PwnPeter.
+
+Under the Apache License, Version 2.0 (Sections 4(c) and 4(d)), any
+redistribution or derivative work MUST retain this NOTICE file and
+preserve the attribution to PwnPeter and the upstream projects listed below.
+
+------------------------------------------------------------------------------
+Upstream Projects
+
+This repository is a derivative work of:
+
+  - Wallawalla47/Infernix
+    https://github.com/Wallawalla47/Infernix
+    Licensed under the Apache License, Version 2.0.
+
+  - eugene-kamenev/Infernix-dgx-spark-gb10
+    https://github.com/eugene-kamenev/Infernix-dgx-spark-gb10
+    Copyright 2026 Eugene Kamenev.
+    Licensed under the Apache License, Version 2.0.
+
+  - Neroued/ninfer
+    https://github.com/Neroued/ninfer
+    The project on which Infernix is based.
+
+------------------------------------------------------------------------------
+Bundled Third-Party Components
+
+The following components are distributed under third_party/. Each remains
+under its own license; see the license files, source headers, and
+README.infernix.md notes in the corresponding third_party/ directory.
+
+  - XGrammar
+    Copyright (c) 2024 by XGrammar Contributors. Apache License 2.0.
+
+  - cpp-httplib
+    Copyright (c) 2026 Yuji Hirose. MIT License.
+
+  - libjpeg-turbo
+    See third_party/libjpeg-turbo/LICENSE.md.
+
+  - llama-jinja, derived from llama.cpp (https://github.com/ggml-org/llama.cpp)
+    MIT License. Unicode data: Copyright (c) 1991-2026 Unicode, Inc.
+
+  - nlohmann/json
+    Copyright (c) 2013-2025 Niels Lohmann. MIT License.
+
+  - spdlog
+    Copyright (c) 2015-present, Gabi Melman & spdlog contributors. MIT License.
+
+  - toml++
+    Copyright (c) Mark Gillard. MIT License.
+
+  - utf8proc
+    Copyright (c) 2014-2021 Steven G. Johnson, Jiahao Chen, Tony Kelman,
+    Jonas Fonseca, and other contributors. MIT "expat" License.
+
+------------------------------------------------------------------------------
+Model Weights
+
+Model weights are not included in this repository. They are obtained
+separately and are subject to their respective upstream model licenses.
+
+------------------------------------------------------------------------------
+Trademarks
+
+The NVIDIA and Qwen names and logos shown in assets/ belong to their
+respective owners. They identify the supported hardware and model only and
+do not imply sponsorship or endorsement.

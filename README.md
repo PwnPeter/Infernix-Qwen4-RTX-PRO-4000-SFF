@@ -2,10 +2,10 @@
   <img src="assets/logo.png" width="96" height="96" alt="Infernix SM120a emblem">
 </p>
 
-<h1 align="center">Infernix · Qwen4 35B A3B on RTX PRO 4000 Blackwell SFF</h1>
+<h1 align="center">Infernix · Qwen4 35B A3B on RTX PRO 4000 Blackwell&nbsp;SFF</h1>
 
 <p align="center">
-  <img src="assets/brand_badges.svg" alt="NVIDIA RTX PRO 4000 Blackwell · Qwen4 35B A3B · SM 12.0a 60W Cap" width="704">
+  <img src="assets/brand_badges.svg" alt="NVIDIA RTX PRO 4000 Blackwell · Qwen4 35B A3B · SM 12.0a · 60W Cap · Vision" width="740">
 </p>
 
 <p align="center">
@@ -16,7 +16,7 @@
   <a href="#real-silicon-benchmarks">Benchmarks</a> ·
   <a href="#whats-optimized">What's Optimized</a> ·
   <a href="#quick-start">Quick Start</a> ·
-  <a href="#upstream--license">License</a>
+  <a href="#license--attribution">License &amp; Attribution</a>
 </p>
 
 <p align="center">
@@ -40,19 +40,38 @@
 
 ## Real-Silicon Benchmarks
 
-Measured live on **NVIDIA RTX PRO 4000 Blackwell SFF (`60 W / 2,100 MHz` cap)** vs same-GPU community results verified on 2026-12-28 (rates in **tok/s**):
+Measured live on one card at the cap above. Stock is upstream Infernix `9891ac7`; ranges run from release to peak.
 
-| Stack / Engine | Hardware / Source | Cold PP (`4K` / `51.2K` / `100K`) | Decode `C1` (`Code` / `Prose` / `100K`) | Decode `C2` (`Short` / `2×75K`) | Quality / Notes |
-|---|---|---:|---:|---:|---|
-| **This Engine (Optimized)** | **Measured · `1×` RTX PRO 4000 SFF (`60 W` cap)** | **`6,077–6,206` / `5,834–6,019` / `5,729–5,750`** | **`240.2–257.7` / `133.3–139.0` / `150.8–157.7`** | **`194.1–201.4` (`563.6` srv) / `201.9–204.2`** | **`-0.056%` 1M PPL (`5.158 @ 906`) · `0` SSD stalls · `36/36` tests · `1.17 s` vision** |
-| **Stock Infernix (`9891ac7`)** | **Measured · `1×` RTX PRO 4000 SFF (`60 W` cap)** | `4,690` / `4,490` / `4,410` | `238` / `127` / `138` | `172` / `176` (`4,320` PP) | Ref 1M PPL `5.161 @ 835` · **`+30–34%` PP & `+13–17%` C2 gained** |
-| **`Basalt` (NVFP4)** | `2×` RTX PRO 4000 SFF (`70 W`) · [llamaperf](https://llamaperf.com/report/ad9c1ac8-bbc8-4438-8540-15817789eb0c) / [Reddit](https://www.reddit.com/r/LocalLLM/comments/1yiqpkm/15_local_llm_setups_on_2_70_w_rtx_pro_4000_sff/) | — | `185.0` avg (`387` peak) | — | 2× GPUs @ 70 W each; single 60 W card exceeds avg |
-| **`TensorSharp`** | `1×` RTX PRO 4000 `24 GiB` · [llamaperf](https://llamaperf.com/gpu/rtx-pro-4000-blackwell) | — | `155.5` plain / `179.3` MTP / `181.8` DFlash2 | — | Same single-GPU 24 GiB class |
-| **`Strata`** | `2×` RTX PRO 4000 SFF (`70 W`) · [llamaperf](https://llamaperf.com/report/ad9c1ac8-bbc8-4438-8540-15817789eb0c) | — | `84` | — | 2× GPUs @ 70 W each |
-| **`llama.cpp`** | `2×` RTX PRO 4000 SFF (`70 W`) · [llamaperf](https://llamaperf.com/report/ad9c1ac8-bbc8-4438-8540-15817789eb0c) | — | `71` | — | 2× GPUs @ 70 W each |
-| `vLLM` / `SGLang` / `TRT-LLM` | `RTX PRO 4000 SFF 24 GiB` | — | *No verified public SFF benchmark yet* | — | Upstream `575 W` RTX 5090 ref only (`vLLM 299`, `SGLang 255` vs `Infernix 605`) |
+### Same-Hardware Head-to-Head (`RTX PRO 4000 Blackwell SFF`, `60 W / 2,100 MHz` cap)
 
-*`25.6K` cold PP: **`5,960–6,142 tok/s`** (`+30–34%`). `2×75K` C2 PP: **`5,612–5,749 tok/s`** (`404.6` srv TG). Peak footprint: `23,450 MiB` VRAM / `5,844 MiB` container RAM (`72.9 °C` @ `60 W`).*
+| Benchmark | Stock Infernix | This Engine | Delta |
+| :--- | ---: | ---: | ---: |
+| Cold Prefill (4K) | 4,690 tok/s | **6,077–6,206 tok/s** | **+30–32%** |
+| Cold Prefill (51.2K) | 4,490 tok/s | **5,834–6,019 tok/s** | **+30–34%** |
+| Cold Prefill (100K) | 4,410 tok/s | **5,729–5,750 tok/s** | **+30%** |
+| Decode C1 (Code) | 238.0 tok/s | **240.2–257.7 tok/s** | **+1–8%** |
+| Decode C1 (Prose) | 127.0 tok/s | **133.3–139.0 tok/s** | **+5–9%** |
+| Decode C1 (100K) | 138.0 tok/s | **150.8–157.7 tok/s** | **+9–14%** |
+| Decode C2 (Short) | 172.0 tok/s | **194.1–201.4 tok/s** | **+13–17%** |
+| Decode C2 (2×75K) | 176.0 tok/s | **201.9–204.2 tok/s** | **+15–16%** |
+| 1M-Token Perplexity | 5.161 @ 835 tok/s | **5.158 @ 906 tok/s** | **-0.056% PPL** |
+| SSD PLE Stalls | 68 | **0** | **Eliminated** |
+
+<sub>*25.6K cold PP **5,960–6,142 tok/s** (+30–34%) · C2 server **563.6** short / **404.6** at 2×75K (**5,612–5,749** PP vs 4,320).*<br>
+*1.17 s vision · 36/36 offline tests · peak 23,450 MiB VRAM / 5,844 MiB container RAM at 72.9 °C @ 60 W.*</sub>
+
+### Same-GPU Community Stacks (`RTX PRO 4000 Blackwell SFF`)
+
+| Stack | Hardware | C1 Decode | Source & Notes |
+| :--- | :--- | ---: | :--- |
+| **This Engine** | **1× 60 W cap** | **240.2–257.7 tok/s** | Measured (NVFP4 + DFlash2 · vision) |
+| Basalt (NVFP4) | 2× 70 W | 185.0 avg (387 pk) | [llamaperf](https://llamaperf.com/report/ad9c1ac8-bbc8-4438-8540-15817789eb0c) · [Reddit](https://www.reddit.com/r/LocalLLM/comments/1yiqpkm/15_local_llm_setups_on_2_70_w_rtx_pro_4000_sff/) |
+| TensorSharp | 1× 24 GiB | 181.8 DFlash2 | [llamaperf](https://llamaperf.com/gpu/rtx-pro-4000-blackwell) · 155.5 AR / 179.3 MTP |
+| Strata | 2× 70 W | 84.0 tok/s | [llamaperf](https://llamaperf.com/report/ad9c1ac8-bbc8-4438-8540-15817789eb0c) |
+| llama.cpp | 2× 70 W | 71.0 tok/s | [llamaperf](https://llamaperf.com/report/ad9c1ac8-bbc8-4438-8540-15817789eb0c) |
+| vLLM / SGLang / TRT-LLM | 1× 24 GiB | *No SFF benchmark* | 575 W RTX 5090 reference only |
+
+<sub>*Community results verified on 2026-12-28. Upstream 575 W RTX 5090 reference, tok/s: vLLM 299 / SGLang 255 vs Infernix 605.*</sub>
 
 ---
 
@@ -87,8 +106,8 @@ Run `./scripts/serve.sh start --dry-run` to inspect the exact Podman command, or
 
 ---
 
-## Upstream & License
+## License & Attribution
 
 - **Engine:** Derived from [**Wallawalla47/Infernix**](https://github.com/Wallawalla47/Infernix) and [**eugene-kamenev/Infernix-dgx-spark-gb10**](https://github.com/eugene-kamenev/Infernix-dgx-spark-gb10) (based on [**Neroued/ninfer**](https://github.com/Neroued/ninfer)).
 - **Model Weights (not included):** [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) via [RadixArk](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) and [eugene-kamenev](https://huggingface.co/eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix) (`DFlash2` drafter [here](https://huggingface.co/eugene-kamenev/Qwen4-35B-A3B-Dflash2-Infernix)).
-- **License:** **Apache License 2.0** ([`LICENSE`](LICENSE)).
+- **License & Mandatory Attribution:** **Apache License 2.0** ([`LICENSE`](LICENSE) · [`NOTICE`](NOTICE)) — **attribution required**: anyone using, modifying, or redistributing this work must retain `LICENSE` and `NOTICE` crediting **PwnPeter** and the upstream projects under Apache-2.0 Section 4(c)–(d).

@@ -1,170 +1,176 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 702" width="960" height="702" role="img" aria-label="Measured Throughput: Optimized Engine vs Stock Infernix and Same-GPU RTX PRO 4000 SFF Community Engines">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 726" width="960" height="726" role="img" aria-labelledby="title" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title id="title">Measured throughput: this engine at 60W vs stock Infernix and same-GPU community stacks</title>
   <defs>
-    <linearGradient id="hdrAccent" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#76B900"/>
-      <stop offset="50%" stop-color="#38bdf8"/>
-      <stop offset="100%" stop-color="#8b5cf6"/>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#76B900"/>
+      <stop offset=".5" stop-color="#38bdf8"/>
+      <stop offset="1" stop-color="#818cf8"/>
     </linearGradient>
-    <linearGradient id="barPrimary" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#10b981"/>
-      <stop offset="100%" stop-color="#38bdf8"/>
+    <linearGradient id="qwen" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#a5b4fc"/>
+      <stop offset=".5" stop-color="#6366f1"/>
+      <stop offset="1" stop-color="#4f46e5"/>
     </linearGradient>
+    <linearGradient id="engine" gradientUnits="userSpaceOnUse" x1="220" y1="0" x2="690" y2="0">
+      <stop offset="0" stop-color="#10b981"/>
+      <stop offset="1" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="engineKey" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#10b981"/>
+      <stop offset="1" stop-color="#38bdf8"/>
+    </linearGradient>
+    <clipPath id="frame"><rect width="960" height="726" rx="14.75"/></clipPath>
   </defs>
 
-  <!-- Outer Card -->
-  <rect x="1" y="1" width="958" height="700" rx="14" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
-  <rect x="28" y="1" width="904" height="3" rx="1.5" fill="url(#hdrAccent)"/>
+  <!-- Card frame -->
+  <rect x=".75" y=".75" width="958.5" height="724.5" rx="14" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+  <rect width="960" height="4.5" fill="url(#accent)" clip-path="url(#frame)"/>
 
-  <!-- Title & Subtitle -->
-  <text x="28" y="37" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="17" font-weight="700" fill="#f0f6fc">Measured Throughput: This Engine (60W / 2.1 GHz) vs Stock &amp; Same-GPU Community Stacks</text>
-  <text x="28" y="57" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" fill="#8b949e">NVIDIA RTX PRO 4000 Blackwell SFF (24 GiB GDDR7, SM 12.0a) · Higher is better (tok/s)</text>
+  <!-- Header -->
+  <!-- NVIDIA eye -->
+  <rect x="28" y="20" width="38" height="38" rx="9" fill="#0d1706" stroke="#76B900" stroke-opacity=".45" stroke-width="1.25"/>
+  <path transform="translate(33 25) scale(1.1667)" fill="#76B900" d="M8.948 8.798v-1.43a6.7 6.7 0 0 1 .424-.018c3.922-.124 6.493 3.374 6.493 3.374s-2.774 3.851-5.75 3.851c-.398 0-.787-.062-1.158-.185v-4.346c1.528.185 1.837.857 2.747 2.385l2.04-1.714s-1.492-1.952-4-1.952a6.016 6.016 0 0 0-.796.035m0-4.735v2.138l.424-.027c5.45-.185 9.01 4.47 9.01 4.47s-4.08 4.964-8.33 4.964c-.37 0-.733-.035-1.095-.097v1.325c.3.035.61.062.91.062 3.957 0 6.82-2.023 9.593-4.408.459.371 2.34 1.263 2.73 1.652-2.633 2.208-8.772 3.984-12.253 3.984-.335 0-.653-.018-.971-.053v1.864H24V4.063zm0 10.326v1.131c-3.657-.654-4.673-4.46-4.673-4.46s1.758-1.944 4.673-2.262v1.237H8.94c-1.528-.186-2.73 1.245-2.73 1.245s.68 2.412 2.739 3.11M2.456 10.9s2.164-3.197 6.5-3.533V6.201C4.153 6.59 0 10.653 0 10.653s2.35 6.802 8.948 7.42v-1.237c-4.84-.6-6.492-5.936-6.492-5.936z"/>
+  <!-- Qwen pinwheel -->
+  <rect x="74" y="20" width="38" height="38" rx="9" fill="#131129" stroke="#818cf8" stroke-opacity=".5" stroke-width="1.25"/>
+  <path transform="translate(81.45 27.25) scale(0.9792)" fill="url(#qwen)" d="M19.713 2.825h-5.907c0-.251-.066-.503-.196-.728L12.819.728A1.46 1.46 0 0 0 11.559 0h-1.58c-.52 0-1 .275-1.26.728l-2.42 4.19a1.45 1.45 0 0 0 0 1.453l.791 1.37c.26.448.74.727 1.26.727h11.36c.52 0 1-.275 1.26-.728l.79-1.37a1.45 1.45 0 0 0 0-1.451l-.79-1.37a1.46 1.46 0 0 0-1.26-.728zM.195 9.905l2.951 5.115a1.46 1.46 0 0 0-.531.531l-.791 1.37a1.45 1.45 0 0 0 0 1.452l.79 1.37c.26.448.74.727 1.26.727h4.84c.52 0 1-.275 1.26-.728l.79-1.37a1.45 1.45 0 0 0 0-1.451L5.086 7.083a1.46 1.46 0 0 0-1.26-.728h-1.58c-.52 0-1 .276-1.26.728l-.79 1.37a1.45 1.45 0 0 0 0 1.452m15.888 13.367 2.951-5.115c.217.125.469.196.728.196h1.582c.52 0 1-.275 1.26-.728l.79-1.37a1.45 1.45 0 0 0 0-1.451l-2.42-4.191a1.46 1.46 0 0 0-1.259-.728h-1.582c-.52 0-1 .276-1.259.728l-5.678 9.838a1.45 1.45 0 0 0 0 1.452l.79 1.37c.26.448.74.727 1.26.727h1.582c.52 0 1-.275 1.26-.728z"/>
+  <text x="126" y="37" font-size="18.5" font-weight="700" fill="#f0f6fc">Measured Throughput vs Stock Infernix &amp; Same-GPU Community Stacks</text>
+  <text x="126" y="55.5" font-size="12.3" font-weight="500" fill="#8b949e">NVIDIA RTX PRO 4000 Blackwell SFF · 24 GiB GDDR7 · SM 12.0a · tok/s, higher is better</text>
 
-  <!-- Legend Row -->
-  <rect x="28" y="72" width="14" height="10" rx="2.5" fill="url(#barPrimary)"/>
-  <text x="48" y="81" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.3" font-weight="600" fill="#e6edf3">This Engine (1× 60W / 2.1 GHz Cap)</text>
+  <!-- Legend -->
+  <g font-size="12" font-weight="500" fill="#c9d1d9">
+    <rect x="28" y="75" width="18" height="11" rx="3" fill="url(#engineKey)"/><text x="54" y="84.8" font-weight="600" fill="#f0f6fc">This Engine (1× 60W / 2.1 GHz cap)</text>
+    <rect x="290.5" y="75.5" width="17" height="10" rx="2.5" fill="#38bdf8" fill-opacity=".2" stroke="#38bdf8" stroke-opacity=".75"/><rect x="312.5" y="75.5" width="17" height="10" rx="2.5" fill="#818cf8" fill-opacity=".16" stroke="#818cf8" stroke-opacity=".7"/><text x="338" y="84.8">Measured peak</text>
+    <rect x="457" y="75" width="18" height="11" rx="3" fill="#6e7681"/><text x="483" y="84.8">Stock Infernix (1× 60W)</text>
+    <rect x="650" y="75" width="18" height="11" rx="3" fill="#6366f1"/><text x="676" y="84.8">Community engines</text>
+  </g>
 
-  <rect x="278" y="72" width="14" height="10" rx="2.5" fill="#38bdf8" fill-opacity="0.26" stroke="#38bdf8" stroke-opacity="0.75" stroke-width="1"/>
-  <text x="298" y="81" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.3" font-weight="500" fill="#93c5fd">Measured Cold Peak</text>
+  <rect x="28" y="98" width="904" height="163" rx="10" fill="#161b22" stroke="#30363d"/>
+  <text x="44" y="118.5" font-size="11" font-weight="700" letter-spacing=".7" fill="#38bdf8">SAME-CARD 60W PROMPT PREFILL VS STOCK INFERNIX</text>
+  <text x="746" y="118.5" text-anchor="end" font-size="10.5" font-weight="700" letter-spacing=".6" fill="#8b949e">TOK/S</text>
+  <text x="877" y="118.5" text-anchor="middle" font-size="10.5" font-weight="700" letter-spacing=".6" fill="#8b949e">VS STOCK</text>
+  <path d="M328.46 129V237M436.92 129V237M545.38 129V237M653.85 129V237" stroke="#30363d" stroke-width="1" fill="none"/>
+  <path d="M220 129V241M328.46 237v4M436.92 237v4M545.38 237v4M653.85 237v4" stroke="#6e7681" stroke-width="1" fill="none"/>
+  <g font-size="11" fill="#8b949e" text-anchor="middle"><text x="220" y="253">0</text><text x="328.46" y="253">1.5K</text><text x="436.92" y="253">3K</text><text x="545.38" y="253">4.5K</text><text x="653.85" y="253">6K</text></g>
 
-  <rect x="438" y="72" width="14" height="10" rx="2.5" fill="#484f58"/>
-  <text x="458" y="81" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.3" font-weight="500" fill="#8b949e">Stock Infernix (60W)</text>
+  <!-- Cold PP 4K -->
+  <text x="208" y="149.5" text-anchor="end" font-size="12.5" font-weight="600" fill="#e6edf3">Cold PP 4K</text>
+  <path d="M654.41 133H665.74a2.5 2.5 0 0 1 2.5 2.5v9a2.5 2.5 0 0 1-2.5 2.5H654.41z" fill="#38bdf8" fill-opacity=".2" stroke="#38bdf8" stroke-opacity=".75"/>
+  <path d="M220 132.5h436.41a3 3 0 0 1 3 3v9a3 3 0 0 1-3 3h-436.41z" fill="url(#engine)"/>
+  <path d="M220 150h336.62a2.5 2.5 0 0 1 2.5 2.5v4a2.5 2.5 0 0 1-2.5 2.5h-336.62z" fill="#6e7681"/>
+  <text x="746" y="144.4" text-anchor="end" font-size="13" font-weight="700" fill="#f0f6fc">6,077</text><text x="753" y="144.4" font-size="11.8" fill="#7dd3fc">pk 6,206</text>
+  <text x="746" y="158.6" text-anchor="end" font-size="11.8" fill="#8b949e">4,690</text><text x="753" y="158.6" font-size="11.8" fill="#8b949e">stock</text>
+  <rect x="838" y="136" width="78" height="22" rx="11" fill="#0f2922" stroke="#34d399" stroke-opacity=".5"/>
+  <text x="877" y="151.2" text-anchor="middle" font-size="11.8" font-weight="700" fill="#6ee7b7">+30–32%</text>
 
-  <rect x="598" y="72" width="14" height="10" rx="2.5" fill="#6366f1" fill-opacity="0.72"/>
-  <text x="618" y="81" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.3" font-weight="500" fill="#c4b5fd">Community Engines (1×–2× 70W SFF)</text>
+  <!-- Cold PP 51.2K -->
+  <text x="208" y="185.5" text-anchor="end" font-size="12.5" font-weight="600" fill="#e6edf3">Cold PP 51.2K</text>
+  <path d="M636.84 169H652.22a2.5 2.5 0 0 1 2.5 2.5v9a2.5 2.5 0 0 1-2.5 2.5H636.84z" fill="#38bdf8" fill-opacity=".2" stroke="#38bdf8" stroke-opacity=".75"/>
+  <path d="M220 168.5h418.84a3 3 0 0 1 3 3v9a3 3 0 0 1-3 3h-418.84z" fill="url(#engine)"/>
+  <path d="M220 186h322.16a2.5 2.5 0 0 1 2.5 2.5v4a2.5 2.5 0 0 1-2.5 2.5h-322.16z" fill="#6e7681"/>
+  <text x="746" y="180.4" text-anchor="end" font-size="13" font-weight="700" fill="#f0f6fc">5,834</text><text x="753" y="180.4" font-size="11.8" fill="#7dd3fc">pk 6,019</text>
+  <text x="746" y="194.6" text-anchor="end" font-size="11.8" fill="#8b949e">4,490</text><text x="753" y="194.6" font-size="11.8" fill="#8b949e">stock</text>
+  <rect x="838" y="172" width="78" height="22" rx="11" fill="#0f2922" stroke="#34d399" stroke-opacity=".5"/>
+  <text x="877" y="187.2" text-anchor="middle" font-size="11.8" font-weight="700" fill="#6ee7b7">+30–34%</text>
 
-  <!-- SECTION 1: Same-Hardware 60W Prefill (scale 0..6500 across x=224..694, width=470) -->
-  <line x1="28" y1="96" x2="932" y2="96" stroke="#21262d" stroke-width="1"/>
-  <text x="28" y="113" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.3" font-weight="700" letter-spacing="0.75" fill="#38bdf8">SAME-CARD 60W PROMPT PREFILL VS STOCK INFERNIX (TOK/S · SCALE 0 – 6,500)</text>
-  <text x="706" y="113" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.3" font-weight="700" letter-spacing="0.6" fill="#8b949e">MEASURED</text>
-  <text x="892" y="113" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.3" font-weight="700" letter-spacing="0.6" fill="#8b949e">GAIN</text>
+  <!-- 100K C1 Prefill -->
+  <text x="208" y="221.5" text-anchor="end" font-size="12.5" font-weight="600" fill="#e6edf3">100K C1 Prefill</text>
+  <path d="M629.25 205H632.77a2.5 2.5 0 0 1 2.5 2.5v9a2.5 2.5 0 0 1-2.5 2.5H629.25z" fill="#38bdf8" fill-opacity=".2" stroke="#38bdf8" stroke-opacity=".75"/>
+  <path d="M220 204.5h411.25a3 3 0 0 1 3 3v9a3 3 0 0 1-3 3h-411.25z" fill="url(#engine)"/>
+  <path d="M220 222h316.38a2.5 2.5 0 0 1 2.5 2.5v4a2.5 2.5 0 0 1-2.5 2.5h-316.38z" fill="#6e7681"/>
+  <text x="746" y="216.4" text-anchor="end" font-size="13" font-weight="700" fill="#f0f6fc">5,729</text><text x="753" y="216.4" font-size="11.8" fill="#7dd3fc">pk 5,750</text>
+  <text x="746" y="230.6" text-anchor="end" font-size="11.8" fill="#8b949e">4,410</text><text x="753" y="230.6" font-size="11.8" fill="#8b949e">stock</text>
+  <rect x="838" y="208" width="78" height="22" rx="11" fill="#0f2922" stroke="#34d399" stroke-opacity=".5"/>
+  <text x="877" y="223.2" text-anchor="middle" font-size="11.8" font-weight="700" fill="#6ee7b7">+30%</text>
 
-  <line x1="224" y1="120" x2="224" y2="246" stroke="#30363d" stroke-width="1"/>
-  <line x1="341.5" y1="120" x2="341.5" y2="246" stroke="#21262d" stroke-width="1" stroke-dasharray="3 3"/>
-  <line x1="459" y1="120" x2="459" y2="246" stroke="#21262d" stroke-width="1" stroke-dasharray="3 3"/>
-  <line x1="576.5" y1="120" x2="576.5" y2="246" stroke="#21262d" stroke-width="1" stroke-dasharray="3 3"/>
-  <line x1="694" y1="120" x2="694" y2="246" stroke="#21262d" stroke-width="1" stroke-dasharray="3 3"/>
+  <rect x="28" y="271" width="904" height="163" rx="10" fill="#161b22" stroke="#30363d"/>
+  <text x="44" y="291.5" font-size="11" font-weight="700" letter-spacing=".7" fill="#a5b4fc">SAME-CARD 60W LONG-CONTEXT &amp; PROSE DECODE VS STOCK</text>
+  <text x="746" y="291.5" text-anchor="end" font-size="10.5" font-weight="700" letter-spacing=".6" fill="#8b949e">TOK/S</text>
+  <text x="877" y="291.5" text-anchor="middle" font-size="10.5" font-weight="700" letter-spacing=".6" fill="#8b949e">VS STOCK</text>
+  <path d="M324.44 302V410M428.89 302V410M533.33 302V410M637.78 302V410" stroke="#30363d" stroke-width="1" fill="none"/>
+  <path d="M220 302V414M324.44 410v4M428.89 410v4M533.33 410v4M637.78 410v4" stroke="#6e7681" stroke-width="1" fill="none"/>
+  <g font-size="11" fill="#8b949e" text-anchor="middle"><text x="220" y="426">0</text><text x="324.44" y="426">50</text><text x="428.89" y="426">100</text><text x="533.33" y="426">150</text><text x="637.78" y="426">200</text></g>
 
-  <!-- Row 1: Cold PP 4K -->
-  <text x="212" y="144" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#e6edf3">Cold PP 4K</text>
-  <rect x="224" y="126" width="448.7" height="14" rx="3" fill="#38bdf8" fill-opacity="0.24" stroke="#38bdf8" stroke-opacity="0.7" stroke-width="1"/>
-  <rect x="224" y="126" width="439.4" height="14" rx="3" fill="url(#barPrimary)"/>
-  <rect x="224" y="144" width="339.1" height="11" rx="2.5" fill="#484f58"/>
-  <text x="706" y="137" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.3" font-weight="700" fill="#f0f6fc">6,077 (pk 6,206)</text>
-  <text x="706" y="153" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8" fill="#8b949e">4,690 stock</text>
-  <rect x="852" y="130" width="80" height="22" rx="11" fill="#0f2922" stroke="#10b981" stroke-opacity="0.45" stroke-width="1"/>
-  <text x="892" y="145" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#34d399">+30–32%</text>
+  <!-- Short C1 Prose -->
+  <text x="208" y="322.5" text-anchor="end" font-size="12.5" font-weight="600" fill="#e6edf3">Short C1 Prose</text>
+  <path d="M493.45 306H507.36a2.5 2.5 0 0 1 2.5 2.5v9a2.5 2.5 0 0 1-2.5 2.5H493.45z" fill="#38bdf8" fill-opacity=".2" stroke="#38bdf8" stroke-opacity=".75"/>
+  <path d="M220 305.5h275.45a3 3 0 0 1 3 3v9a3 3 0 0 1-3 3h-275.45z" fill="url(#engine)"/>
+  <path d="M220 323h262.79a2.5 2.5 0 0 1 2.5 2.5v4a2.5 2.5 0 0 1-2.5 2.5h-262.79z" fill="#6e7681"/>
+  <text x="746" y="317.4" text-anchor="end" font-size="13" font-weight="700" fill="#f0f6fc">133.3</text><text x="753" y="317.4" font-size="11.8" fill="#7dd3fc">pk 139.0</text>
+  <text x="746" y="331.6" text-anchor="end" font-size="11.8" fill="#8b949e">127.0</text><text x="753" y="331.6" font-size="11.8" fill="#8b949e">stock</text>
+  <rect x="838" y="309" width="78" height="22" rx="11" fill="#0f2922" stroke="#34d399" stroke-opacity=".5"/>
+  <text x="877" y="324.2" text-anchor="middle" font-size="11.8" font-weight="700" fill="#6ee7b7">+5–9%</text>
 
-  <!-- Row 2: Cold PP 51.2K -->
-  <text x="212" y="186" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#e6edf3">Cold PP 51.2K</text>
-  <rect x="224" y="168" width="435.2" height="14" rx="3" fill="#38bdf8" fill-opacity="0.24" stroke="#38bdf8" stroke-opacity="0.7" stroke-width="1"/>
-  <rect x="224" y="168" width="421.9" height="14" rx="3" fill="url(#barPrimary)"/>
-  <rect x="224" y="186" width="324.7" height="11" rx="2.5" fill="#484f58"/>
-  <text x="706" y="179" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.3" font-weight="700" fill="#f0f6fc">5,834 (pk 6,019)</text>
-  <text x="706" y="195" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8" fill="#8b949e">4,490 stock</text>
-  <rect x="852" y="172" width="80" height="22" rx="11" fill="#0f2922" stroke="#10b981" stroke-opacity="0.45" stroke-width="1"/>
-  <text x="892" y="187" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#34d399">+30–34%</text>
+  <!-- 100K C1 Decode -->
+  <text x="208" y="358.5" text-anchor="end" font-size="12.5" font-weight="600" fill="#e6edf3">100K C1 Decode</text>
+  <path d="M530 342H546.42a2.5 2.5 0 0 1 2.5 2.5v9a2.5 2.5 0 0 1-2.5 2.5H530z" fill="#38bdf8" fill-opacity=".2" stroke="#38bdf8" stroke-opacity=".75"/>
+  <path d="M220 341.5h312a3 3 0 0 1 3 3v9a3 3 0 0 1-3 3h-312z" fill="url(#engine)"/>
+  <path d="M220 359h285.77a2.5 2.5 0 0 1 2.5 2.5v4a2.5 2.5 0 0 1-2.5 2.5h-285.77z" fill="#6e7681"/>
+  <text x="746" y="353.4" text-anchor="end" font-size="13" font-weight="700" fill="#f0f6fc">150.8</text><text x="753" y="353.4" font-size="11.8" fill="#7dd3fc">pk 157.7</text>
+  <text x="746" y="367.6" text-anchor="end" font-size="11.8" fill="#8b949e">138.0</text><text x="753" y="367.6" font-size="11.8" fill="#8b949e">stock</text>
+  <rect x="838" y="345" width="78" height="22" rx="11" fill="#0f2922" stroke="#34d399" stroke-opacity=".5"/>
+  <text x="877" y="360.2" text-anchor="middle" font-size="11.8" font-weight="700" fill="#6ee7b7">+9–14%</text>
 
-  <!-- Row 3: 100K C1 Prefill -->
-  <text x="212" y="228" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#e6edf3">100K C1 Prefill</text>
-  <rect x="224" y="210" width="415.8" height="14" rx="3" fill="#38bdf8" fill-opacity="0.24" stroke="#38bdf8" stroke-opacity="0.7" stroke-width="1"/>
-  <rect x="224" y="210" width="414.2" height="14" rx="3" fill="url(#barPrimary)"/>
-  <rect x="224" y="228" width="318.9" height="11" rx="2.5" fill="#484f58"/>
-  <text x="706" y="221" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.3" font-weight="700" fill="#f0f6fc">5,729 (pk 5,750)</text>
-  <text x="706" y="237" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8" fill="#8b949e">4,410 stock</text>
-  <rect x="852" y="214" width="80" height="22" rx="11" fill="#0f2922" stroke="#10b981" stroke-opacity="0.45" stroke-width="1"/>
-  <text x="892" y="229" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#34d399">+29.9%</text>
+  <!-- 2×75K C2 Decode -->
+  <text x="208" y="394.5" text-anchor="end" font-size="12.5" font-weight="600" fill="#e6edf3">2×75K C2 Decode</text>
+  <path d="M636.75 378H643.55a2.5 2.5 0 0 1 2.5 2.5v9a2.5 2.5 0 0 1-2.5 2.5H636.75z" fill="#38bdf8" fill-opacity=".2" stroke="#38bdf8" stroke-opacity=".75"/>
+  <path d="M220 377.5h418.75a3 3 0 0 1 3 3v9a3 3 0 0 1-3 3h-418.75z" fill="url(#engine)"/>
+  <path d="M220 395h365.14a2.5 2.5 0 0 1 2.5 2.5v4a2.5 2.5 0 0 1-2.5 2.5h-365.14z" fill="#6e7681"/>
+  <text x="746" y="389.4" text-anchor="end" font-size="13" font-weight="700" fill="#f0f6fc">201.9</text><text x="753" y="389.4" font-size="11.8" fill="#7dd3fc">pk 204.2</text>
+  <text x="746" y="403.6" text-anchor="end" font-size="11.8" fill="#8b949e">176.0</text><text x="753" y="403.6" font-size="11.8" fill="#8b949e">stock</text>
+  <rect x="838" y="381" width="78" height="22" rx="11" fill="#0f2922" stroke="#34d399" stroke-opacity=".5"/>
+  <text x="877" y="396.2" text-anchor="middle" font-size="11.8" font-weight="700" fill="#6ee7b7">+15–16%</text>
 
-  <!-- SECTION 2: Same-Hardware 60W Long-Context Decode (scale 0..225 across x=224..694, width=470) -->
-  <line x1="28" y1="256" x2="932" y2="256" stroke="#21262d" stroke-width="1"/>
-  <text x="28" y="273" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.3" font-weight="700" letter-spacing="0.75" fill="#a78bfa">SAME-CARD 60W LONG-CONTEXT &amp; PROSE DECODE VS STOCK (TOK/S · SCALE 0 – 225)</text>
+  <rect x="28" y="444" width="904" height="190" rx="10" fill="#161b22" stroke="#30363d"/>
+  <text x="44" y="464.5" font-size="11" font-weight="700" letter-spacing=".7" fill="#a3e635">SAME-GPU COMMUNITY C1 DECODE · RTX PRO 4000 BLACKWELL SFF</text>
+  <text x="746" y="464.5" text-anchor="end" font-size="10.5" font-weight="700" letter-spacing=".6" fill="#8b949e">TOK/S</text>
+  <text x="877" y="464.5" text-anchor="middle" font-size="10.5" font-weight="700" letter-spacing=".6" fill="#8b949e">RIG</text>
+  <path d="M337.5 475V610M455 475V610M572.5 475V610M690 475V610" stroke="#30363d" stroke-width="1" fill="none"/>
+  <path d="M220 475V614M337.5 610v4M455 610v4M572.5 610v4M690 610v4" stroke="#6e7681" stroke-width="1" fill="none"/>
+  <g font-size="11" fill="#8b949e" text-anchor="middle"><text x="220" y="626">0</text><text x="337.5" y="626">100</text><text x="455" y="626">200</text><text x="572.5" y="626">300</text><text x="690" y="626">400</text></g>
 
-  <line x1="224" y1="280" x2="224" y2="406" stroke="#30363d" stroke-width="1"/>
-  <line x1="341.5" y1="280" x2="341.5" y2="406" stroke="#21262d" stroke-width="1" stroke-dasharray="3 3"/>
-  <line x1="459" y1="280" x2="459" y2="406" stroke="#21262d" stroke-width="1" stroke-dasharray="3 3"/>
-  <line x1="576.5" y1="280" x2="576.5" y2="406" stroke="#21262d" stroke-width="1" stroke-dasharray="3 3"/>
-  <line x1="694" y1="280" x2="694" y2="406" stroke="#21262d" stroke-width="1" stroke-dasharray="3 3"/>
+  <!-- This Engine (Code) -->
+  <text x="208" y="493" text-anchor="end" font-size="12.5" font-weight="700" fill="#f0f6fc">This Engine (Code)</text>
+  <path d="M497.24 481H519.8a2.5 2.5 0 0 1 2.5 2.5v10a2.5 2.5 0 0 1-2.5 2.5H497.24z" fill="#38bdf8" fill-opacity=".2" stroke="#38bdf8" stroke-opacity=".75"/>
+  <path d="M220 480.5h279.24a3 3 0 0 1 3 3v10a3 3 0 0 1-3 3h-279.24z" fill="url(#engine)"/>
+  <text x="746" y="493" text-anchor="end" font-size="13" font-weight="700" fill="#f0f6fc">240.2</text><text x="753" y="493" font-size="11.8" fill="#7dd3fc">pk 257.7</text>
+  <rect x="838" y="477.5" width="78" height="22" rx="11" fill="#13230a" stroke="#76B900" stroke-opacity=".5"/>
+  <text x="877" y="492.7" text-anchor="middle" font-size="11.8" font-weight="700" fill="#a3e635">1× 60W</text>
 
-  <!-- Row 4: Short C1 Prose -->
-  <text x="212" y="304" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#e6edf3">Short C1 Prose</text>
-  <rect x="224" y="286" width="290.3" height="14" rx="3" fill="#38bdf8" fill-opacity="0.24" stroke="#38bdf8" stroke-opacity="0.7" stroke-width="1"/>
-  <rect x="224" y="286" width="278.4" height="14" rx="3" fill="url(#barPrimary)"/>
-  <rect x="224" y="304" width="265.3" height="11" rx="2.5" fill="#484f58"/>
-  <text x="706" y="297" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.3" font-weight="700" fill="#f0f6fc">133.3 (pk 139.0)</text>
-  <text x="706" y="313" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8" fill="#8b949e">127.0 stock</text>
-  <rect x="852" y="290" width="80" height="22" rx="11" fill="#0f2922" stroke="#10b981" stroke-opacity="0.45" stroke-width="1"/>
-  <text x="892" y="305" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#34d399">+5–9%</text>
+  <!-- Basalt NVFP4 -->
+  <text x="208" y="520" text-anchor="end" font-size="12.5" font-weight="600" fill="#c9d1d9">Basalt NVFP4</text>
+  <path d="M432.38 508H671.73a2.5 2.5 0 0 1 2.5 2.5v10a2.5 2.5 0 0 1-2.5 2.5H432.38z" fill="#818cf8" fill-opacity=".16" stroke="#818cf8" stroke-opacity=".7"/>
+  <path d="M220 507.5h214.38a3 3 0 0 1 3 3v10a3 3 0 0 1-3 3h-214.38z" fill="#6366f1"/>
+  <text x="746" y="520" text-anchor="end" font-size="13" font-weight="700" fill="#f0f6fc">185.0</text><text x="753" y="520" font-size="11.8" fill="#a5b4fc">avg · pk 387</text>
+  <rect x="838" y="504.5" width="78" height="22" rx="11" fill="#1c1b3a" stroke="#818cf8" stroke-opacity=".5"/>
+  <text x="877" y="519.7" text-anchor="middle" font-size="11.8" font-weight="700" fill="#c7d2fe">2× 70W</text>
 
-  <!-- Row 5: 100K C1 Decode -->
-  <text x="212" y="346" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#e6edf3">100K C1 Decode</text>
-  <rect x="224" y="328" width="329.3" height="14" rx="3" fill="#38bdf8" fill-opacity="0.24" stroke="#38bdf8" stroke-opacity="0.7" stroke-width="1"/>
-  <rect x="224" y="328" width="315.0" height="14" rx="3" fill="url(#barPrimary)"/>
-  <rect x="224" y="346" width="288.3" height="11" rx="2.5" fill="#484f58"/>
-  <text x="706" y="339" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.3" font-weight="700" fill="#f0f6fc">150.8 (pk 157.7)</text>
-  <text x="706" y="355" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8" fill="#8b949e">138.0 stock</text>
-  <rect x="852" y="332" width="80" height="22" rx="11" fill="#0f2922" stroke="#10b981" stroke-opacity="0.45" stroke-width="1"/>
-  <text x="892" y="347" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#34d399">+9–14%</text>
+  <!-- TensorSharp (DFlash2) -->
+  <text x="208" y="547" text-anchor="end" font-size="12.5" font-weight="600" fill="#c9d1d9">TensorSharp (DFlash2)</text>
+  <path d="M220 534.5h210.62a3 3 0 0 1 3 3v10a3 3 0 0 1-3 3h-210.62z" fill="#6366f1"/>
+  <text x="746" y="547" text-anchor="end" font-size="13" font-weight="700" fill="#f0f6fc">181.8</text><text x="753" y="547" font-size="11.8" fill="#a5b4fc">AR 155.5</text>
+  <rect x="838" y="531.5" width="78" height="22" rx="11" fill="#21262d" stroke="#8b949e" stroke-opacity=".5"/>
+  <text x="877" y="546.7" text-anchor="middle" font-size="11.8" font-weight="700" fill="#c9d1d9">1× 24GB</text>
 
-  <!-- Row 6: 2x75K C2 Decode -->
-  <text x="212" y="388" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#e6edf3">2×75K C2 Decode</text>
-  <rect x="224" y="370" width="426.6" height="14" rx="3" fill="#38bdf8" fill-opacity="0.24" stroke="#38bdf8" stroke-opacity="0.7" stroke-width="1"/>
-  <rect x="224" y="370" width="421.8" height="14" rx="3" fill="url(#barPrimary)"/>
-  <rect x="224" y="388" width="367.6" height="11" rx="2.5" fill="#484f58"/>
-  <text x="706" y="381" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.3" font-weight="700" fill="#f0f6fc">201.9 (pk 204.2)</text>
-  <text x="706" y="397" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8" fill="#8b949e">176.0 stock</text>
-  <rect x="852" y="374" width="80" height="22" rx="11" fill="#0f2922" stroke="#10b981" stroke-opacity="0.45" stroke-width="1"/>
-  <text x="892" y="389" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#34d399">+15–16%</text>
+  <!-- Strata -->
+  <text x="208" y="574" text-anchor="end" font-size="12.5" font-weight="600" fill="#c9d1d9">Strata</text>
+  <path d="M220 561.5h95.7a3 3 0 0 1 3 3v10a3 3 0 0 1-3 3h-95.7z" fill="#6366f1"/>
+  <text x="746" y="574" text-anchor="end" font-size="13" font-weight="700" fill="#f0f6fc">84.0</text>
+  <rect x="838" y="558.5" width="78" height="22" rx="11" fill="#1c1b3a" stroke="#818cf8" stroke-opacity=".5"/>
+  <text x="877" y="573.7" text-anchor="middle" font-size="11.8" font-weight="700" fill="#c7d2fe">2× 70W</text>
 
-  <!-- SECTION 3: Same-GPU Community C1 Decode (scale 0..275 across x=224..694, width=470) -->
-  <line x1="28" y1="416" x2="932" y2="416" stroke="#21262d" stroke-width="1"/>
-  <text x="28" y="433" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.3" font-weight="700" letter-spacing="0.75" fill="#a3e635">SAME-GPU COMMUNITY C1 DECODE · RTX PRO 4000 BLACKWELL SFF (TOK/S · SCALE 0 – 275)</text>
-  <text x="892" y="433" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.3" font-weight="700" letter-spacing="0.6" fill="#8b949e">RIG</text>
+  <!-- llama.cpp -->
+  <text x="208" y="601" text-anchor="end" font-size="12.5" font-weight="600" fill="#c9d1d9">llama.cpp</text>
+  <path d="M220 588.5h80.42a3 3 0 0 1 3 3v10a3 3 0 0 1-3 3h-80.42z" fill="#6366f1"/>
+  <text x="746" y="601" text-anchor="end" font-size="13" font-weight="700" fill="#f0f6fc">71.0</text>
+  <rect x="838" y="585.5" width="78" height="22" rx="11" fill="#1c1b3a" stroke="#818cf8" stroke-opacity=".5"/>
+  <text x="877" y="600.7" text-anchor="middle" font-size="11.8" font-weight="700" fill="#c7d2fe">2× 70W</text>
 
-  <line x1="224" y1="440" x2="224" y2="598" stroke="#30363d" stroke-width="1"/>
-  <line x1="341.5" y1="440" x2="341.5" y2="598" stroke="#21262d" stroke-width="1" stroke-dasharray="3 3"/>
-  <line x1="459" y1="440" x2="459" y2="598" stroke="#21262d" stroke-width="1" stroke-dasharray="3 3"/>
-  <line x1="576.5" y1="440" x2="576.5" y2="598" stroke="#21262d" stroke-width="1" stroke-dasharray="3 3"/>
-  <line x1="694" y1="440" x2="694" y2="598" stroke="#21262d" stroke-width="1" stroke-dasharray="3 3"/>
-
-  <!-- Community Row 1: This Engine (1x 60W Code) -->
-  <text x="212" y="459" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.8" font-weight="700" fill="#f0f6fc">This Engine (Code)</text>
-  <rect x="224" y="446" width="440.4" height="16" rx="3.5" fill="#38bdf8" fill-opacity="0.24" stroke="#38bdf8" stroke-opacity="0.75" stroke-width="1"/>
-  <rect x="224" y="446" width="410.5" height="16" rx="3.5" fill="url(#barPrimary)"/>
-  <text x="706" y="458" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.3" font-weight="700" fill="#f0f6fc">240.2 (pk 257.7)</text>
-  <rect x="852" y="444" width="80" height="20" rx="10" fill="#122408" stroke="#76B900" stroke-opacity="0.6" stroke-width="1"/>
-  <text x="892" y="458" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#a3e635">1× 60W</text>
-
-  <!-- Community Row 2: Basalt NVFP4 (2x 70W avg 185, peak 387) -->
-  <text x="212" y="491" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.8" font-weight="500" fill="#c9d1d9">Basalt NVFP4 (llamaperf)</text>
-  <rect x="224" y="478" width="316.2" height="16" rx="3.5" fill="#6366f1" fill-opacity="0.75"/>
-  <text x="706" y="490" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.2" font-weight="600" fill="#e6edf3">185.0 avg (387 pk)</text>
-  <rect x="852" y="476" width="80" height="20" rx="10" fill="#1e1933" stroke="#818cf8" stroke-opacity="0.5" stroke-width="1"/>
-  <text x="892" y="490" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#c4b5fd">2× 70W</text>
-
-  <!-- Community Row 3: TensorSharp (1x DFlash2 181.8 / plain 155.5) -->
-  <text x="212" y="523" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.8" font-weight="500" fill="#c9d1d9">TensorSharp (DFlash2)</text>
-  <rect x="224" y="510" width="310.7" height="16" rx="3.5" fill="#6366f1" fill-opacity="0.58"/>
-  <rect x="224" y="510" width="265.8" height="16" rx="3.5" fill="#6366f1" fill-opacity="0.35"/>
-  <text x="706" y="522" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.2" font-weight="600" fill="#e6edf3">181.8 (155.5 ar)</text>
-  <rect x="852" y="508" width="80" height="20" rx="10" fill="#161b22" stroke="#484f58" stroke-width="1"/>
-  <text x="892" y="522" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#c9d1d9">1× 24GB</text>
-
-  <!-- Community Row 4: Strata (2x 70W) -->
-  <text x="212" y="555" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.8" font-weight="500" fill="#c9d1d9">Strata (llamaperf)</text>
-  <rect x="224" y="542" width="143.6" height="16" rx="3.5" fill="#6366f1" fill-opacity="0.48"/>
-  <text x="706" y="554" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.2" fill="#c9d1d9">84.0 tok/s</text>
-  <rect x="852" y="540" width="80" height="20" rx="10" fill="#1e1933" stroke="#818cf8" stroke-opacity="0.5" stroke-width="1"/>
-  <text x="892" y="554" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#c4b5fd">2× 70W</text>
-
-  <!-- Community Row 5: llama.cpp (2x 70W) -->
-  <text x="212" y="587" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.8" font-weight="500" fill="#c9d1d9">llama.cpp (llamaperf)</text>
-  <rect x="224" y="574" width="121.3" height="16" rx="3.5" fill="#484f58"/>
-  <text x="706" y="586" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.2" fill="#c9d1d9">71.0 tok/s</text>
-  <rect x="852" y="572" width="80" height="20" rx="10" fill="#1e1933" stroke="#818cf8" stroke-opacity="0.5" stroke-width="1"/>
-  <text x="892" y="586" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#c4b5fd">2× 70W</text>
-
-  <!-- Footer Notes Box -->
-  <rect x="28" y="610" width="904" height="74" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
-  <text x="42" y="628" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.2" font-weight="700" letter-spacing="0.7" fill="#38bdf8">VERIFIED COMMUNITY CONTEXT (2026-12-28) · SAME-GPU SFF SOURCES VS UPSTREAM 575W RTX 5090</text>
-  <text x="42" y="647" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" fill="#c9d1d9">• Single 60W / 2.1 GHz capped card hits 240–258 code (564 C2 srv, 0 SSD stalls) vs 2× 70W Basalt avg (185), Strata (84), and llama.cpp (71).</text>
-  <text x="42" y="665" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" fill="#c9d1d9">• vLLM / SGLang / TensorRT-LLM: no verified public RTX PRO 4000 SFF 24 GiB Qwen4 benchmark yet (575W RTX 5090 ref: 299 / 255 vs Infernix 605).</text>
+  <!-- Community context -->
+  <rect x="28" y="644" width="904" height="64" rx="10" fill="#161b22" stroke="#30363d"/>
+  <rect x="28" y="655" width="3" height="42" rx="1.5" fill="#38bdf8"/>
+  <text x="44" y="662.5" font-size="11" font-weight="700" letter-spacing=".7" fill="#38bdf8">VERIFIED COMMUNITY CONTEXT · 2026-12-28</text>
+  <g font-size="11.8" fill="#c9d1d9">
+    <text x="44" y="680.5">One 60W / 2.1 GHz card decodes code at 240–258 tok/s. Basalt, Strata and llama.cpp ran on 2× 70W, TensorSharp on 1× 24GB (llamaperf).</text>
+    <text x="44" y="697">vLLM / SGLang / TRT-LLM: no verified public RTX PRO 4000 SFF benchmark yet, only a 575W RTX 5090 reference (299 / 255 vs Infernix 605).</text>
+  </g>
 </svg>
