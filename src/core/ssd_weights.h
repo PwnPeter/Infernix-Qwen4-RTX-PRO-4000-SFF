@@ -46,4 +46,20 @@ inline bool rtx_ple_census() noexcept { return rtx_feature("INFERNIX_RTX_PLE_CEN
 inline std::uint64_t ssd_gpu_ple_cache_bytes() {
     return ssd_unsigned("INFERNIX_SSD_GPU_PLE_CACHE_MIB", 768, 1024) << 20;
 }
+// Discrete SM 12.0 GPUs stream resident experts from GDDR7 through a larger L2:
+// cap persisting L2 to 1/8 so transient decode workspace stays pinned without
+// starving weight/KV cache lines. Integrated SM 12.1 (GB10 UMA) keeps 3/8.
+inline std::size_t rtx_persisting_l2_target_bytes(bool integrated, int major, int minor,
+                                                  std::size_t l2_bytes, std::size_t max_persist,
+                                                  bool rtx_l2) noexcept {
+    const bool streaming = !integrated && major == 12 && minor == 0 && rtx_l2;
+    const std::size_t want = streaming ? l2_bytes / 8 : l2_bytes * 3 / 8;
+    return want < max_persist ? want : max_persist;
+}
+// Half-wave CTA threshold for doubling 128-row NVFP4 residual TMA tiles to 64-row
+// tiles while remaining inside a single SM wave (24 on 48-SM GB10, 35 on 70-SM RTX PRO 4000).
+inline int rtx_tma_half_wave_ctas(int sms, bool dynamic_wave) noexcept {
+    if (!dynamic_wave || sms <= 48) { return 24; }
+    return sms / 2;
+}
 } // namespace infernix

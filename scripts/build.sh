@@ -37,7 +37,7 @@ if git -C "$root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     fi
 fi
 
-printf 'Wave 10 SM120a in-repo source tree verified (revision %s)\n' "${revision:0:12}"
+printf 'SM 12.0a v1.1.0 in-repo source tree verified (revision %s)\n' "${revision:0:12}"
 if [[ $mode == --check ]]; then
     exit 0
 fi

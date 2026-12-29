@@ -6,9 +6,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     pkg-config zlib1g-dev && rm -rf /var/lib/apt/lists/*
 RUN ln -s /usr/local/cuda/lib64/stubs/libcuda.so /usr/local/cuda/lib64/libcuda.so.1
 ENV LIBRARY_PATH=/usr/local/cuda/lib64/stubs
-ARG ENGINE_COMMIT=9ab66715883a70bb1ae78b8ed87506c9bfac027b
+ARG ENGINE_COMMIT=72d4b11b
 ARG BUILD_JOBS=4
-ENV INFERNIX_BUILD_ID=${ENGINE_COMMIT}-sm120-wave10
+ENV INFERNIX_BUILD_ID=${ENGINE_COMMIT}-sm120-v1.1.0
 COPY CMakeLists.txt /src/
 COPY apps /src/apps
 COPY cmake /src/cmake
@@ -27,10 +27,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl libavcodec60 libavformat60 libavutil58 libcurl4t64 \
     libhwloc15 libjpeg-turbo8 libswscale7 liburing2 libzstd1 zlib1g \
     && rm -rf /var/lib/apt/lists/*
-ARG ENGINE_COMMIT=9ab66715883a70bb1ae78b8ed87506c9bfac027b
+ARG ENGINE_COMMIT=72d4b11b
 LABEL org.opencontainers.image.revision=${ENGINE_COMMIT} \
-      org.opencontainers.image.title="infernix-qwen4-sm120-wave10" \
-      org.opencontainers.image.description="Wave 10 SM120a-optimized Infernix engine for Qwen4 35B A3B on RTX PRO 4000 Blackwell SFF"
+      org.opencontainers.image.version="1.1.0" \
+      org.opencontainers.image.title="infernix-qwen4-sm120" \
+      org.opencontainers.image.description="SM 12.0a-optimized Infernix engine for Qwen4 35B A3B on NVIDIA RTX PRO 4000 Blackwell SFF"
 ENV INFERNIX_EXPERTS_ON_GPU=1 \
     INFERNIX_SSD_ONLY_WEIGHTS=1 \
     INFERNIX_DRAFT_EXPERT_PRUNE=0 \

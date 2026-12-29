@@ -18,5 +18,13 @@ for product in infernix-serve infernix-perplexity; do
             exit 1
         fi
     done
-    echo "$product verified GDN T=2..8 activation loads after each path's dependency wait"
+    mma_symbol=$(awk '
+        $1 == "Function" && index($2, "gdn_control_rotate_mma") { sub(/:$/, "", $2); print $2; matches++ }
+        END { if (matches != 1) exit 1 }' "$resources")
+    if ! cuobjdump -sass -fun "$mma_symbol" "$binary" >"$tmp/asm_mma" 2>"$tmp/errors_mma" ||
+       ! awk -f tests/offline/gdn_order_mma.awk "$tmp/asm_mma"; then
+        tail -3 "$tmp/errors_mma" >&2
+        exit 1
+    fi
+    echo "$product verified GDN T=2..8 skinny AND T=9..16 MMA activation loads strictly after ACQBULK (0 spills, 0 LDG.E.CONSTANT)"
 done

@@ -1,4 +1,5 @@
 #include "core/device.h"
+#include "core/ssd_weights.h"
 #include "core/pinned_gate.cuh"
 
 #include <algorithm>
@@ -102,7 +103,9 @@ DeviceContext::DeviceContext(int device_id) : device(device_id) {
         const std::size_t max_persist = static_cast<std::size_t>(props.persistingL2CacheMaxSize);
         const std::size_t l2_bytes =
             props.l2CacheSize > 0 ? static_cast<std::size_t>(props.l2CacheSize) : max_persist;
-        const std::size_t target = std::min(max_persist, l2_bytes * 3 / 8);
+        const std::size_t target = rtx_persisting_l2_target_bytes(
+            props.integrated != 0, props.major, props.minor, l2_bytes, max_persist,
+            rtx_feature("INFERNIX_RTX_L2"));
         if (target > 0) {
             const cudaError_t l2_err = cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, target);
             if (l2_err == cudaErrorNotSupported || l2_err == cudaErrorInvalidValue) {

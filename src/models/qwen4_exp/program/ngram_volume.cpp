@@ -218,14 +218,19 @@ NgramVolume::MetadataStats NgramVolume::metadata_stats() const noexcept {
     return {metadata_->reads.load(), ns, metadata_->errors.load()};
 }
 
-PleIssuePolicy::Path NgramVolume::dispatch(std::size_t blocks) noexcept {
-    const bool warming = metadata_ && !metadata_->ns.load(std::memory_order_relaxed);
-    return issue_.dispatch(blocks, warming);
+PleIssuePolicy::Path NgramVolume::dispatch(std::size_t blocks, bool scan) noexcept {
+    const bool warming = metadata_ && (!metadata_->ns.load(std::memory_order_acquire) ||
+                                       metadata_->errors.load(std::memory_order_relaxed) != 0);
+    return issue_.dispatch(blocks, warming, scan);
 }
 
 void NgramVolume::finish_startup() noexcept {
-    if (!metadata_) { return; }
-    if (!metadata_->ns.load() || metadata_->errors.load()) {
+    if (!metadata_) {
+        // Without a completed metadata pre-warm walk, keep automatic hybrid reads on the pool.
+        issue_.latch(PleIssuePolicy::Reason::Startup);
+        return;
+    }
+    if (!metadata_->ns.load(std::memory_order_acquire) || metadata_->errors.load(std::memory_order_relaxed)) {
         issue_.latch(PleIssuePolicy::Reason::Startup);
         for (auto& thread : metadata_->threads) { thread.request_stop(); }
     }
@@ -286,13 +291,19 @@ NgramVolume::NgramVolume(const std::filesystem::path& path, const NgramTableConf
             issue_ = PleIssuePolicy(PleIssuePolicy::Mode::Pread);
         } else {
             const bool hybrid = rtx_feature("INFERNIX_RTX_PLE_HYBRID");
-            const auto pool_min = hybrid ? ssd_unsigned("INFERNIX_RTX_PLE_POOL_MIN", kInFlight, kInFlight) : kInFlight;
-            const auto stall_us = ssd_unsigned("INFERNIX_RTX_PLE_AIO_STALL_US", 300, 100000000);
+            // Wave 12: decode bursts of 24+ blocks use the pool; 1..23 stay on monitored AIO.
+            const auto pool_min = hybrid ? ssd_unsigned("INFERNIX_RTX_PLE_POOL_MIN", PleIssuePolicy::kHybridPoolMin,
+                                                        kInFlight)
+                                         : kInFlight;
+            const auto stall_us = ssd_unsigned("INFERNIX_RTX_PLE_AIO_STALL_US", 2000, 100000000);
+            // 0 restores the Wave 11 lifetime Stall latch.
+            const auto cooldown_ms = ssd_unsigned("INFERNIX_RTX_PLE_AIO_COOLDOWN_MS",
+                                                  PleIssuePolicy::kStallCooldownMs, 3600000);
             if (pool_min < 2 || stall_us < 50) {
                 throw std::invalid_argument("PLE readers require POOL_MIN >= 2 and AIO_STALL_US >= 50");
             }
             issue_ = PleIssuePolicy(hybrid ? PleIssuePolicy::Mode::Hybrid : PleIssuePolicy::Mode::Auto,
-                                    pool_min, stall_us);
+                                    pool_min, stall_us, cooldown_ms);
         }
     }
     defer_admit_ = rtx_feature("INFERNIX_RTX_PLE_DEFER_ADMIT");
@@ -507,7 +518,9 @@ NgramVolume::Counters NgramVolume::read_traffic(std::size_t first, std::size_t c
 
 void NgramVolume::reserve_lead(AnchorRead& lead) {
     reserve_anchors(lead);
-    if (rtx_feature("INFERNIX_RTX_PLE_LEAD_POOL")) { issue_.latch(PleIssuePolicy::Reason::Lead); }
+    // Warm-safe Hybrid: confirmed leads use monitored AIO once MetadataWarm succeeds. A slow
+    // group selects ReaderPool for the bounded stall cooldown. Opt-in =1 restores W10 pool-only.
+    if (rtx_feature("INFERNIX_RTX_PLE_LEAD_POOL", false)) { issue_.latch(PleIssuePolicy::Reason::Lead); }
 }
 
 void NgramVolume::reserve_anchors(AnchorRead& early) const {
@@ -605,6 +618,8 @@ void NgramVolume::read_rows(std::span<const std::uint32_t> rows, std::span<std::
         throw std::logic_error("early PLE read must match a validated demand on the same volume");
     }
     const bool split_tail = split_aio_ && access == PleAccess::Decode;
+    // Prompt scans are bursts even when GPU filtering leaves few misses: pool, never monitored AIO.
+    const bool scan = access == PleAccess::Scan;
     if (!protect_decode_) { access = PleAccess::Ordinary; }
     const std::uint8_t hit_bits = access == PleAccess::Decode ? 1U | kDemandBit : 1U;
     if (out.size() != rows.size() * table_.row_bytes) {
@@ -744,7 +759,7 @@ void NgramVolume::read_rows(std::span<const std::uint32_t> rows, std::span<std::
         pending = scattered_offsets_;
     }
     const auto count = pending.size();
-    const auto path = dispatch(count);
+    const auto path = dispatch(count, scan);
     const bool pread = path == PleIssuePolicy::Path::Pread;
     const auto issuers = split_tail ? issue_.tail_issuers(count) : 1;
     const auto issue_start = std::chrono::steady_clock::now();
@@ -1130,14 +1145,17 @@ NgramVolume::ReadProbe NgramVolume::probe_reads(std::size_t reads, double max_se
             batch_offsets[i] = table_.header_bytes + (state >> 33U) % table_.blocks * table_.block_bytes;
         }
         const std::span offsets(batch_offsets.data(), batch);
+        const bool warming = metadata_ && !metadata_->ns.load(std::memory_order_acquire);
         const auto wave_start = std::chrono::steady_clock::now();
-        if (dispatch(batch) == PleIssuePolicy::Path::Pread) {
+        if (issue_.dispatch(batch, warming) == PleIssuePolicy::Path::Pread) {
             read_parallel(offsets, ring_, {});
         } else {
             file_.read_direct_blocks(offsets, table_.block_bytes, {ring_, batch * table_.block_bytes}, {});
         }
-        issue_.observe_probe(batch, std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now() - wave_start).count());
+        const auto wave_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - wave_start).count();
+        // Do not latch Startup against pre-warmed btrfs metadata while MetadataWarm is still walking.
+        if (!warming) { issue_.observe_probe(batch, wave_ns); }
         probe.reads += batch;
         probe.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
         if (probe.seconds >= max_seconds) { break; }

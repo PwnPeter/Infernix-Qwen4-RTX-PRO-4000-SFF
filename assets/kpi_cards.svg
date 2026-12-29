@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 292" width="960" height="292" role="img" aria-labelledby="title" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
-  <title id="title">Qwen4 35B A3B on NVIDIA RTX PRO 4000 Blackwell SFF: key performance highlights</title>
+  <title id="title">Qwen4 35B A3B on NVIDIA RTX PRO 4000 Blackwell SFF: v1.1.0 key performance highlights</title>
   <defs>
     <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
       <stop offset="0" stop-color="#76B900"/>
@@ -26,18 +26,18 @@
   <!-- Qwen pinwheel -->
   <rect x="80" y="23" width="42" height="42" rx="10" fill="#131129" stroke="#818cf8" stroke-opacity=".5" stroke-width="1.25"/>
   <path transform="translate(88.22 31) scale(1.0833)" fill="url(#qwen)" d="M19.713 2.825h-5.907c0-.251-.066-.503-.196-.728L12.819.728A1.46 1.46 0 0 0 11.559 0h-1.58c-.52 0-1 .275-1.26.728l-2.42 4.19a1.45 1.45 0 0 0 0 1.453l.791 1.37c.26.448.74.727 1.26.727h11.36c.52 0 1-.275 1.26-.728l.79-1.37a1.45 1.45 0 0 0 0-1.451l-.79-1.37a1.46 1.46 0 0 0-1.26-.728zM.195 9.905l2.951 5.115a1.46 1.46 0 0 0-.531.531l-.791 1.37a1.45 1.45 0 0 0 0 1.452l.79 1.37c.26.448.74.727 1.26.727h4.84c.52 0 1-.275 1.26-.728l.79-1.37a1.45 1.45 0 0 0 0-1.451L5.086 7.083a1.46 1.46 0 0 0-1.26-.728h-1.58c-.52 0-1 .276-1.26.728l-.79 1.37a1.45 1.45 0 0 0 0 1.452m15.888 13.367 2.951-5.115c.217.125.469.196.728.196h1.582c.52 0 1-.275 1.26-.728l.79-1.37a1.45 1.45 0 0 0 0-1.451l-2.42-4.191a1.46 1.46 0 0 0-1.259-.728h-1.582c-.52 0-1 .276-1.259.728l-5.678 9.838a1.45 1.45 0 0 0 0 1.452l.79 1.37c.26.448.74.727 1.26.727h1.582c.52 0 1-.275 1.26-.728z"/>
-  <text x="138" y="41" font-size="20" font-weight="700" fill="#f0f6fc">Qwen4 35B A3B<tspan fill="#6e7681"> · </tspan>Real-Silicon Inference Highlights</text>
-  <text x="138" y="61" font-size="12.5" font-weight="500" fill="#8b949e">SM 12.0a-optimized C++20/CUDA engine · FastQ-RHT16 NVFP4 + DFlash2 + SSD PLE</text>
+  <text x="138" y="41" font-size="20" font-weight="700" fill="#f0f6fc">Qwen4 35B A3B<tspan fill="#6e7681"> · </tspan>v1.1.0 Inference Highlights</text>
+  <text x="138" y="61" font-size="12.5" font-weight="500" fill="#8b949e">SM 12.0a C++20/CUDA engine · GDN_CONTROL ON + ScorePair QSA + Hybrid libaio PLE</text>
 
   <!-- Status -->
-  <rect x="752" y="29" width="180" height="30" rx="15" fill="#0f2922" stroke="#34d399" stroke-opacity=".5"/>
-  <circle cx="771" cy="44" r="7" fill="#34d399"/>
-  <path d="M767.8 44.2l2.3 2.3 4.2-4.6" fill="none" stroke="#0f2922" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
-  <text x="785.5" y="48.4" textLength="131.2" lengthAdjust="spacingAndGlyphs" font-size="12.5" font-weight="600" fill="#a7f3d0">Verified · 36/36 Tests</text>
+  <rect x="742" y="29" width="190" height="30" rx="15" fill="#0f2922" stroke="#34d399" stroke-opacity=".5"/>
+  <circle cx="761" cy="44" r="7" fill="#34d399"/>
+  <path d="M757.8 44.2l2.3 2.3 4.2-4.6" fill="none" stroke="#0f2922" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="775" y="48.4" font-size="12.5" font-weight="600" fill="#a7f3d0">v1.1.0 · 38/38 Tests</text>
 
   <!-- Hardware disclosure -->
   <rect x="28" y="80" width="904" height="34" rx="9" fill="#161b22" stroke="#30363d"/>
-  <text x="480" y="101.2" text-anchor="middle" font-size="11.8" font-weight="500" fill="#c9d1d9"><tspan font-weight="600" fill="#a3e635">NVIDIA RTX PRO 4000 Blackwell SFF</tspan><tspan fill="#6e7681"> · </tspan><tspan font-weight="600" fill="#f0f6fc">Capped at 60W / 2,100 MHz</tspan> vs 70W / 3,090 MHz Stock<tspan fill="#6e7681"> · </tspan>Vision Active<tspan fill="#6e7681"> · </tspan>Stock Rootless Podman Seccomp</text>
+  <text x="480" y="101.2" text-anchor="middle" font-size="11.6" font-weight="500" fill="#c9d1d9"><tspan font-weight="600" fill="#a3e635">NVIDIA RTX PRO 4000 Blackwell SFF</tspan><tspan fill="#6e7681"> · </tspan><tspan font-weight="600" fill="#f0f6fc">60W / 2,100 MHz Cap (900 MHz warm)</tspan> vs 70W / 3,090 MHz<tspan fill="#6e7681"> · </tspan>Vision 1.20s<tspan fill="#6e7681"> · </tspan>Stock Seccomp</text>
 
   <!-- KPI cards -->
   <rect x="28" y="128" width="214" height="136" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.5"/>
@@ -51,31 +51,31 @@
     <rect x="717.25" y="127.25" width="215.5" height="4" fill="#34d399"/>
   </g>
 
-  <!-- Cold Prefill -->
-  <text x="46" y="155.5" font-size="11" font-weight="700" letter-spacing=".8" fill="#8b949e">COLD PREFILL</text>
-  <text x="46" y="192.5" font-size="32" font-weight="700" fill="#f0f6fc">6,206<tspan dx="6" font-size="15" font-weight="500" fill="#8b949e">tok/s</tspan></text>
-  <rect x="46" y="206.5" width="146" height="23" rx="11.5" fill="#13230a" stroke="#76B900" stroke-opacity=".5"/>
-  <text x="119" y="222.3" text-anchor="middle" font-size="12" font-weight="700" fill="#a3e635">Up to +34% vs stock</text>
-  <text x="46" y="248.5" font-size="12" fill="#8b949e">6,077 4K release · 6,206 peak</text>
+  <!-- Cold Prefill 4K -->
+  <text x="46" y="155.5" font-size="11" font-weight="700" letter-spacing=".8" fill="#8b949e">COLD PREFILL 4K</text>
+  <text x="46" y="192.5" font-size="31" font-weight="700" fill="#f0f6fc">5,916<tspan dx="5" font-size="14" font-weight="500" fill="#8b949e">tok/s</tspan></text>
+  <rect x="46" y="206.5" width="154" height="23" rx="11.5" fill="#13230a" stroke="#76B900" stroke-opacity=".5"/>
+  <text x="123" y="222.3" text-anchor="middle" font-size="11.8" font-weight="700" fill="#a3e635">6,573 /GHz · +26.1%</text>
+  <text x="46" y="248.5" font-size="11.8" fill="#8b949e">5,818 @ 25.6K · 5,663 @ 51K</text>
 
-  <!-- 100K Context Decode -->
-  <text x="276" y="155.5" font-size="11" font-weight="700" letter-spacing=".8" fill="#8b949e">100K CONTEXT DECODE</text>
-  <text x="276" y="192.5" font-size="32" font-weight="700" fill="#f0f6fc">157.7<tspan dx="6" font-size="15" font-weight="500" fill="#8b949e">tok/s</tspan></text>
-  <rect x="276" y="206.5" width="126" height="23" rx="11.5" fill="#0c2636" stroke="#38bdf8" stroke-opacity=".5"/>
-  <text x="339" y="222.3" text-anchor="middle" font-size="12" font-weight="700" fill="#7dd3fc">+14% · 5,750 PP</text>
-  <text x="276" y="248.5" font-size="12" fill="#8b949e">150.8 release · 157.7 peak</text>
+  <!-- 2×75K Dual-Lane -->
+  <text x="276" y="155.5" font-size="11" font-weight="700" letter-spacing=".8" fill="#8b949e">2×75K DUAL-LANE</text>
+  <text x="276" y="192.5" font-size="31" font-weight="700" fill="#f0f6fc">196.7<tspan dx="5" font-size="14" font-weight="500" fill="#8b949e">tok/s</tspan></text>
+  <rect x="276" y="206.5" width="156" height="23" rx="11.5" fill="#0c2636" stroke="#38bdf8" stroke-opacity=".5"/>
+  <text x="354" y="222.3" text-anchor="middle" font-size="11.8" font-weight="700" fill="#7dd3fc">218.5 /GHz Record</text>
+  <text x="276" y="248.5" font-size="11.8" fill="#8b949e">0 cross-lane bleed · 5,229 PP</text>
 
-  <!-- 1M-Token Perplexity -->
-  <text x="506" y="155.5" font-size="11" font-weight="700" letter-spacing=".8" fill="#8b949e">1M-TOKEN PERPLEXITY</text>
-  <text x="506" y="192.5" font-size="32" font-weight="700" fill="#f0f6fc">-0.056%</text>
+  <!-- C1 / C2 Decode -->
+  <text x="506" y="155.5" font-size="11" font-weight="700" letter-spacing=".8" fill="#8b949e">C1 / C2 DECODE</text>
+  <text x="506" y="192.5" font-size="31" font-weight="700" fill="#f0f6fc">233.8<tspan dx="5" font-size="14" font-weight="500" fill="#8b949e">tok/s</tspan></text>
   <rect x="506" y="206.5" width="160" height="23" rx="11.5" fill="#1c1b3a" stroke="#818cf8" stroke-opacity=".5"/>
-  <text x="586" y="222.3" text-anchor="middle" font-size="12" font-weight="700" fill="#c7d2fe">Verified exact (1.04M)</text>
-  <text x="506" y="248.5" font-size="12" fill="#8b949e">5.158 PPL @ 906 tok/s</text>
+  <text x="586" y="222.3" text-anchor="middle" font-size="11.8" font-weight="700" fill="#c7d2fe">259.7 /GHz · GDN ON</text>
+  <text x="506" y="248.5" font-size="11.8" fill="#8b949e">535.9 C2 srv (595/GHz) · 0 NaN</text>
 
-  <!-- Ssd Ple Stalls -->
-  <text x="736" y="155.5" font-size="11" font-weight="700" letter-spacing=".8" fill="#8b949e">SSD PLE STALLS</text>
-  <text x="736" y="192.5" font-size="32" font-weight="700" fill="#f0f6fc">0<tspan dx="6" font-size="15" font-weight="500" fill="#8b949e">stalls</tspan></text>
-  <rect x="736" y="206.5" width="136" height="23" rx="11.5" fill="#0f2922" stroke="#34d399" stroke-opacity=".5"/>
-  <text x="804" y="222.3" text-anchor="middle" font-size="12" font-weight="700" fill="#a7f3d0">68 → 0 eliminated</text>
-  <text x="736" y="248.5" font-size="12" fill="#8b949e">563.6 tok/s C2 server decode</text>
+  <!-- Cold Boot & Host RAM -->
+  <text x="736" y="155.5" font-size="11" font-weight="700" letter-spacing=".8" fill="#8b949e">COLD BOOT &amp; RAM</text>
+  <text x="736" y="192.5" font-size="31" font-weight="700" fill="#f0f6fc">15<tspan dx="5" font-size="14" font-weight="500" fill="#8b949e">sec</tspan></text>
+  <rect x="736" y="206.5" width="162" height="23" rx="11.5" fill="#0f2922" stroke="#34d399" stroke-opacity=".5"/>
+  <text x="817" y="222.3" text-anchor="middle" font-size="11.8" font-weight="700" fill="#a7f3d0">-53% vs v1.0 · 5,588M</text>
+  <text x="736" y="248.5" font-size="11.8" fill="#8b949e">644 libaio calls · 1.20s vision</text>
 </svg>

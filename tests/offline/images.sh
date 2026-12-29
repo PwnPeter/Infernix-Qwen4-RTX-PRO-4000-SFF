@@ -1,9 +1,9 @@
-# Digest-pinned CUDA 13.3.1 Ubuntu 24.04 images (override via env for air-gapped local mirrors).
-ASTRA_DEVEL=${ASTRA_DEVEL:-docker.io/nvidia/cuda:13.3.1-devel-ubuntu24.04@sha256:03c372fd9c65fe7739279f8c65473b315dc61efaaffab03e1e65bc7be7aee61e}
-ASTRA_RUNTIME=${ASTRA_RUNTIME:-docker.io/nvidia/cuda:13.3.1-runtime-ubuntu24.04@sha256:6155abf10c038d0daf166932f2b83865341ee1e9c92b452a6fae01c6ce31a5ac}
-# Optional Clang fixture for offline syntax checks (does not enter the CUDA build or runtime).
-ASTRA_CLANG=${ASTRA_CLANG:-}
-ASTRA_TAG=${ASTRA_TAG:-localhost/infernix-qwen4-sm120:wave10}
+# Pre-provisioned 13.3.1 Ubuntu 24.04 images, including the recipe's apt dependencies.
+ASTRA_DEVEL=localhost/qwen4-ninfer-build@sha256:e67aac983f1ecd84f889f00708bc26f67a2b8f079d84827d75455f9e479cd754
+ASTRA_RUNTIME=localhost/qwen4-ninfer-runtime@sha256:5cd22e69b9e322e14dd67b58f46e6f701a47a2544b599de3300075b8fa65510b
+# The local offline test fixture supplies LLVM 24. It does not enter the CUDA build or runtime.
+ASTRA_CLANG=localhost/mistral5-nano-astra@sha256:86d3907d8c529cab80dc1dc10f1e429a58ce4c8ea00a6d285c0c94093bf782e5
+ASTRA_TAG=localhost/infernix-qwen4-opus:wave12
 # Only changes that affect the product belong in the compiled build ID.
 astra_revision() {
     local revision

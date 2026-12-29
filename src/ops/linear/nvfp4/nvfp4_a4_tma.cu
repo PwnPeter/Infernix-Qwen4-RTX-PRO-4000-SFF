@@ -1,5 +1,6 @@
 #include "ops/linear/nvfp4/nvfp4_a4_tma_launch.h"
 #include "ops/linear/nvfp4/nvfp4_a4_tma.cuh"
+#include "core/ssd_weights.h"
 
 namespace infernix::ops::detail {
 namespace {
@@ -134,8 +135,16 @@ void launch_residual(const Nvfp4A4Operands& p, __nv_bfloat16* output, cudaStream
     // 128-row tiles finishes in 1 wave instead of spilling 64..94 CTAs into a 2nd wave.
     // For N = 2560 at T = 257..384, ctas_128 = 60 leaves a 25% tail wave; 64-row tiles double the
     // grid to 120 CTAs (2.5 waves of 48) eliminating the wave-tail efficiency cliff.
+    static const int half_wave = [] {
+        int device = 0, sms = 48;
+        if (cudaGetDevice(&device) != cudaSuccess ||
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess || sms <= 0) {
+            sms = 48;
+        }
+        return rtx_tma_half_wave_ctas(sms, rtx_feature("INFERNIX_RTX_TMA_WAVE"));
+    }();
     const int ctas_128 = (p.rows / 128) * ((p.tokens + 127) / 128);
-    if (ctas_128 <= 24 || (p.rows == 2560 && p.tokens > 256 && p.tokens <= 384)) {
+    if (ctas_128 <= half_wave || (p.rows == 2560 && p.tokens > 256 && p.tokens <= 384)) {
         launch_nvfp4_a4_tma_mma<Nvfp4ScheduleInstance<
             Nvfp4A4TmaMmaSchedule<128, 4, 1, Promotions, kNvfp4A4ResidualTerms, 64>, K>>(
             p, y, LinearIdentityEpilogue{}, stream, Nvfp4IdentityRows{},

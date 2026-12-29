@@ -25,7 +25,7 @@ def main(directory: Path) -> int:
         over = check(kernels, allowed)
         print(f"{product}: {len(kernels)} symbols, {len(over)} over project limits, "
               f"{len(regressions)} new or increased STACK/LOCAL vs Wave 9")
-        if regressions or len(over) > 40:
+        if regressions or len(over) > 37:
             failed = True
             for error in regressions or over:
                 print(error, file=sys.stderr)

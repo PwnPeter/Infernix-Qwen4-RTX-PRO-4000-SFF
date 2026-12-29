@@ -582,24 +582,76 @@ void test_hybrid(const std::filesystem::path& path, const q4::NgramTableConfig& 
     using Path = Policy::Path;
     using Volume = q4::NgramVolume;
     Policy policy(Policy::Mode::Hybrid);
+    check(policy.pool_min() == 24 && Policy::kHybridPoolMin == 24 &&
+          policy.cooldown_ns() == Policy::kStallCooldownMs * 1000000ULL && Policy::kStallCooldownMs == 10000,
+          "Wave 12 hybrid defaults");
     for (unsigned n = 0; n <= 65; ++n) {
-        const auto expected = !n ? Path::Aio : n < 64 ? Path::MonitoredAio : Path::Pread;
+        const auto expected = !n ? Path::Aio : n < 24 ? Path::MonitoredAio : Path::Pread;
         check(policy.dispatch(n, false) == expected && policy.tail_issuers(n) == 1, "hybrid size boundary");
         check(policy.dispatch(n, true) == (!n ? Path::Aio : Path::Pread), "pending warm must use pool");
+        check(policy.dispatch(n, false, true) == (!n ? Path::Aio : Path::Pread), "prompt scan reached AIO");
     }
-    policy.complete(Path::MonitoredAio, 2, 380000);
-    check(policy.dispatch(16, false) == Path::MonitoredAio, "threshold equality latched the pool");
-    policy.complete(Path::MonitoredAio, 16, 940001);
-    check(policy.stats().reason == Policy::Reason::Stall && policy.stats().stalls == 1 &&
+    // Injected steady-clock stamps make the bounded cooldown exact.
+    constexpr std::uint64_t t0 = 5000000000ULL, cool = Policy::kStallCooldownMs * 1000000ULL;
+    policy.complete_at(t0, Path::MonitoredAio, 2, 2080000);
+    check(policy.dispatch_at(t0, 16, false) == Path::MonitoredAio && policy.reason_at(t0) == Policy::Reason::None,
+          "threshold equality selected the pool");
+    policy.complete_at(t0, Path::MonitoredAio, 16, 2640001);
+    check(policy.reason_at(t0) == Policy::Reason::Stall && policy.stats().stalls == 1 &&
           policy.stats().blocks == 18 && policy.stats().calls == 2, "stall or AIO work miscounted");
-    policy.complete(Path::MonitoredAio, 2, 1); // late healthy anchor cannot undo the decision
-    for (int i = 0; i < 8192; ++i) {
-        check(policy.dispatch(1 + i % 65, false) == Path::Pread, "hybrid returned to AIO after a stall");
+    policy.complete_at(t0 + 1, Path::MonitoredAio, 2, 1); // a late healthy anchor cannot end the cooldown
+    for (std::uint64_t i = 0; i < 8192; ++i) {
+        check(policy.dispatch_at(t0 + i * (cool / 8192), 1 + i % 65, false) == Path::Pread,
+              "hybrid returned to AIO during the stall cooldown");
     }
-    check(policy.stats().calls == 3 && policy.stats().stalls == 1, "latched calls credited to AIO");
+    check(policy.stats().calls == 3 && policy.stats().stalls == 1, "cooldown calls credited to AIO");
+    // Bounded: warm decode groups return to monitored AIO when the window ends; bursts stay on the pool.
+    check(policy.dispatch_at(t0 + cool - 1, 1, false) == Path::Pread &&
+          policy.reason_at(t0 + cool) == Policy::Reason::None &&
+          policy.dispatch_at(t0 + cool, 23, false) == Path::MonitoredAio &&
+          policy.dispatch_at(t0 + cool, 24, false) == Path::Pread &&
+          policy.dispatch_at(t0 + cool, 1, false, true) == Path::Pread, "stall cooldown is not bounded");
+    // A spike within two windows of the previous one doubles the window from
+    // its own completion. A stale slow completion never shortens it.
+    policy.complete_at(t0 + 2 * cool, Path::MonitoredAio, 1, 5000000);
+    policy.complete_at(t0 + cool, Path::MonitoredAio, 1, 5000000);
+    check(policy.dispatch_at(t0 + 4 * cool - 1, 1, false) == Path::Pread &&
+          policy.dispatch_at(t0 + 4 * cool, 1, false) == Path::MonitoredAio && policy.stats().stalls == 3,
+          "repeated spike did not double the window, or a stale stamp shortened it");
+    // A persistently slow drive: each first group after a window stalls again.
+    // The window doubles up to 16x the base, then stays there.
+    std::uint64_t at = t0 + 4 * cool, window = 2 * cool;
+    for (int i = 0; i < 6; ++i) {
+        policy.complete_at(at, Path::MonitoredAio, 1, 5000000);
+        window = std::min(window * 2, 16 * cool);
+        check(policy.dispatch_at(at + window - 1, 1, false) == Path::Pread &&
+              policy.dispatch_at(at + window, 1, false) == Path::MonitoredAio, "stall backoff not bounded at 16x");
+        at += window;
+    }
+    // An isolated spike long after the last one starts again from the base window.
+    at += 100 * cool;
+    policy.complete_at(at, Path::MonitoredAio, 1, 5000000);
+    check(policy.dispatch_at(at + cool - 1, 1, false) == Path::Pread &&
+          policy.dispatch_at(at + cool, 1, false) == Path::MonitoredAio && policy.stats().stalls == 10,
+          "isolated spike inherited the escalated window");
+    // Lifetime causes still win; cooldown 0 restores the Wave 11 lifetime Stall latch.
+    Policy lifetime(Policy::Mode::Hybrid, Policy::kHybridPoolMin, 2000, 0);
+    lifetime.complete_at(t0, Path::MonitoredAio, 16, 2640001);
+    check(lifetime.dispatch_at(t0 + 100 * cool, 1, false) == Path::Pread &&
+          lifetime.reason_at(t0 + 100 * cool) == Policy::Reason::Stall, "cooldown 0 lost the lifetime latch");
+    Policy startup(Policy::Mode::Hybrid);
+    startup.latch(Policy::Reason::Startup);
+    startup.complete_at(t0, Path::MonitoredAio, 16, 2640001);
+    check(startup.dispatch_at(t0 + 100 * cool, 1, false) == Path::Pread &&
+          startup.reason_at(t0 + 100 * cool) == Policy::Reason::Startup, "stall cooldown cleared a Startup latch");
     Policy single(Policy::Mode::Hybrid);
-    single.complete(single.dispatch(1, false), 1, 340001);
+    single.complete(single.dispatch(1, false), 1, 2040001);
     check(single.dispatch(1, false) == Path::Pread, "singleton bypassed AIO feedback");
+    Policy tight(Policy::Mode::Hybrid, 64, 300);
+    tight.complete(Path::MonitoredAio, 2, 380000);
+    check(tight.dispatch(16, false) == Path::MonitoredAio, "custom 300 us equality latched");
+    tight.complete(Path::MonitoredAio, 16, 940001);
+    check(tight.dispatch(16, false) == Path::Pread, "custom 300 us threshold did not latch");
 
     set_cache_env("8");
     ::unsetenv("INFERNIX_RTX_PLE_PREAD_THREADS");
@@ -611,6 +663,11 @@ void test_hybrid(const std::filesystem::path& path, const q4::NgramTableConfig& 
         check(throws<std::invalid_argument>([&] { Volume bad_open(path, table); }), "invalid pool cutoff");
     }
     ::unsetenv(cutoff);
+    for (const char* bad : {"3600001", "x", "-1"}) {
+        ::setenv("INFERNIX_RTX_PLE_AIO_COOLDOWN_MS", bad, 1);
+        check(throws<std::invalid_argument>([&] { Volume bad_open(path, table); }), "invalid stall cooldown");
+    }
+    ::unsetenv("INFERNIX_RTX_PLE_AIO_COOLDOWN_MS");
     ::setenv(base, "49", 1);
     check(throws<std::invalid_argument>([&] { Volume bad_open(path, table); }), "invalid stall threshold");
     // Make route tests independent of filesystem latency. Exact threshold
@@ -654,8 +711,9 @@ void test_hybrid(const std::filesystem::path& path, const q4::NgramTableConfig& 
     volume.read_rows(rows, out, q4::PleAccess::Decode, &anchor, &lead, &ticket);
     const auto aio = volume.aio_stats();
     check(rows_match(rows, out) && lead.blocks() == 2 && volume.counters().reads - prior.reads == 67 &&
-          volume.counters().pread_reads == prior.pread_reads && !volume.counters().split_aio &&
-          aio.calls == 3 && aio.blocks == 67 && !aio.stalls, "expected hybrid groups 2+2+63 after coalescing");
+          volume.counters().pread_reads == prior.pread_reads + 63 && !volume.counters().split_aio &&
+          aio.calls == 2 && aio.blocks == 4 && !aio.stalls,
+          "expected hybrid groups 2+2 on AIO and the 63-block burst on the pool after coalescing");
     check(ticket.pending() && !volume.cached(rows), "gather published Clock before gate");
     const auto before = volume.counters().read_ns;
     const auto ns = volume.admit(ticket);
@@ -663,10 +721,10 @@ void test_hybrid(const std::filesystem::path& path, const q4::NgramTableConfig& 
           volume.counters().admit_rows == rows.size() && volume.counters().admit_ns == ns &&
           volume.counters().read_ns == before + ns, "deferred cost or duplicate admission");
     volume.read_rows(rows, out, q4::PleAccess::Decode, nullptr, nullptr, &ticket);
-    check(!ticket.pending() && rows_match(rows, out) && volume.aio_stats().calls == 3, "hot rows reissued");
+    check(!ticket.pending() && rows_match(rows, out) && volume.aio_stats().calls == 2, "hot rows reissued");
     rows.resize(64);
     for (unsigned i = 0; i < rows.size(); ++i) { rows[i] = (200 + i) * kRowsPerBlock; }
-    check(rows_match(rows, read(volume, rows)) && volume.counters().pread_reads - prior.pread_reads == 64,
+    check(rows_match(rows, read(volume, rows)) && volume.counters().pread_reads - prior.pread_reads == 63 + 64,
           "64 distinct cold blocks did not reach pool");
     ::setenv(cutoff, "3", 1);
     Volume tuned(path, table);
@@ -679,12 +737,73 @@ void test_hybrid(const std::filesystem::path& path, const q4::NgramTableConfig& 
     set_cache_env(nullptr);
 }
 
-// Automatic issue with a confirmed-lead reader. Cross both old expiry
+// Warm-safe Hybrid with confirmed leads uses monitored AIO after MetadataWarm
+// succeeds, keeps >=24-block bursts on the pool (Wave 12), and latches
+// Startup conservatively when MetadataWarm is disabled.
+void test_warm_hybrid_lead(const std::filesystem::path& path, const q4::NgramTableConfig& table) {
+    using Volume = q4::NgramVolume;
+    using Mode = Volume::AnchorMode;
+    using Reason = q4::PleIssuePolicy::Reason;
+    set_cache_env("8");
+    ::unsetenv("INFERNIX_RTX_PLE_PREAD_THREADS");
+    ::unsetenv("INFERNIX_RTX_PLE_HYBRID");
+    ::unsetenv("INFERNIX_RTX_PLE_LEAD_POOL");
+    ::unsetenv("INFERNIX_RTX_PLE_WARM");
+    ::setenv("INFERNIX_RTX_PLE_AIO_STALL_US", "100000000", 1);
+    {
+        Volume volume(path, table);
+        q4::detail::PleReader first, second;
+        Volume::AnchorRead anchor, lead;
+        volume.reserve_anchors(anchor);
+        volume.reserve_lead(lead);
+        volume.join_metadata();
+        volume.finish_startup();
+        check(volume.aio_stats().reason == Reason::None && volume.metadata_stats().ns > 0 &&
+              !volume.metadata_stats().errors, "warmed volume unexpectedly latched pool");
+        std::vector<std::uint32_t> rows(32);
+        for (unsigned j = 0; j < rows.size(); ++j) { rows[j] = (600 + j) * kRowsPerBlock; }
+        const auto group = std::span(rows).first(16);
+        volume.start_anchors(anchor, first, group, Mode::Ahead);
+        volume.start_anchors(anchor, first, group);
+        volume.start_anchors(lead, second, std::span(rows).subspan(15, 16), Mode::Lead, &anchor);
+        Volume::Admission ticket;
+        std::vector<std::byte> out(rows.size() * kRowBytes);
+        volume.read_rows(rows, out, q4::PleAccess::Decode, &anchor, &lead, &ticket);
+        check(rows_match(rows, out) && anchor.reused() && lead.blocks() == 15 && ticket.pending(),
+              "warm hybrid lead gather mismatch");
+        (void)volume.admit(ticket);
+        const auto aio = volume.aio_stats();
+        check(aio.reason == Reason::None && aio.calls >= 3 && aio.blocks == 32 && !aio.stalls &&
+              volume.counters().pread_reads == 0, "warm hybrid did not keep small lead/demand on AIO");
+        std::vector<std::uint32_t> burst(64);
+        for (unsigned j = 0; j < burst.size(); ++j) { burst[j] = (800 + j) * kRowsPerBlock; }
+        check(rows_match(burst, read(volume, burst)) && volume.counters().pread_reads == 64,
+              "64-block cold burst bypassed pool under warm hybrid");
+    }
+    // Disabled PLE_WARM + finish_startup() must conservatively latch Startup.
+    ::setenv("INFERNIX_RTX_PLE_WARM", "0", 1);
+    {
+        Volume unwarmed(path, table);
+        q4::NgramVolume::AnchorRead lead;
+        unwarmed.reserve_lead(lead);
+        unwarmed.finish_startup();
+        const std::vector<std::uint32_t> rows{0, kRowsPerBlock};
+        check(unwarmed.aio_stats().reason == Reason::Startup && rows_match(rows, read(unwarmed, rows)) &&
+              unwarmed.counters().pread_reads == 2 && unwarmed.aio_stats().calls == 0,
+              "unwarmed volume entered AIO after finish_startup");
+    }
+    ::setenv("INFERNIX_RTX_PLE_WARM", "0", 1);
+    ::unsetenv("INFERNIX_RTX_PLE_AIO_STALL_US");
+    set_cache_env(nullptr);
+}
+
+// Explicit INFERNIX_RTX_PLE_LEAD_POOL=1 check across both old expiry
 // boundaries using real file reads and alternate singleton and wider tails.
 void test_lead_pool(const std::filesystem::path& path, const q4::NgramTableConfig& table) {
     using Volume = q4::NgramVolume;
     using Mode = Volume::AnchorMode;
     set_cache_env("8");
+    ::setenv("INFERNIX_RTX_PLE_LEAD_POOL", "1", 1);
     Volume volume(path, table);
     q4::detail::PleReader first, second;
     Volume::AnchorRead anchor, lead;
@@ -737,6 +856,7 @@ void test_lead_pool(const std::filesystem::path& path, const q4::NgramTableConfi
     check(stats.reads == total && stats.pread_reads == total && stats.ahead_used == rounds * 16 &&
           stats.lead_reads == rounds * 15 && !stats.split_aio && !aio.stalls && !aio.calls && !aio.blocks &&
           aio.reason == q4::PleIssuePolicy::Reason::Lead, "lead pool retried AIO or double-counted reads");
+    ::unsetenv("INFERNIX_RTX_PLE_LEAD_POOL");
     set_cache_env(nullptr);
 }
 
@@ -874,13 +994,21 @@ void test_issue(const std::filesystem::path& path, const q4::NgramTableConfig& t
         startup.observe_probe(64, 64 * 21000);
         check(startup.reason() == Policy::Reason::Startup && startup.dispatch(1, false) == Policy::Path::Pread,
               "slow startup probe ignored");
+        // A slow automatic group selects the pool for exactly one bounded cooldown.
         Policy policy(mode);
-        policy.complete(policy.dispatch(32, false), 32, 14000000);
+        constexpr std::uint64_t t0 = 7000000000ULL, cool = Policy::kStallCooldownMs * 1000000ULL;
+        const auto first = policy.dispatch_at(t0, 16, false);
+        check(first == Policy::Path::MonitoredAio, "warm automatic group bypassed monitored AIO");
+        policy.complete_at(t0, first, 16, 14000000);
         for (unsigned i = 0; i < 1024; ++i) {
-            const auto path = policy.dispatch(32, false);
-            check(path == Policy::Path::Pread && policy.tail_issuers(32) == 1, "automatic issue retried AIO");
-            policy.complete(path, 32, 1000);
+            const auto now = t0 + i * (cool / 1024);
+            const auto path = policy.dispatch_at(now, 16, false);
+            check(path == Policy::Path::Pread && policy.reason_at(now) == Policy::Reason::Stall,
+                  "automatic issue retried AIO during the cooldown");
+            policy.complete_at(now, path, 16, 1000);
         }
+        check(policy.dispatch_at(t0 + cool, 16, false) == Policy::Path::MonitoredAio &&
+              policy.stats().stalls == 1 && policy.stats().calls == 1, "automatic issue never left the cooldown");
     }
     constexpr auto name = "INFERNIX_RTX_PLE_PREAD_THREADS";
     for (auto bad : {"1", "7", "17", "-1", "8x"}) {
@@ -1246,6 +1374,7 @@ int main(int argc, char** argv) {
         test_metadata(path, table);
         test_issue(path, table);
         test_hybrid(path, table);
+        test_warm_hybrid_lead(path, table);
         test_lead_pool(path, table);
         test_admission(path, table);
         test_long_pair(path, table);

@@ -16,11 +16,17 @@ demand before inserting into Clock. `INFERNIX_RTX_PLE_DEFER_ADMIT=0` moves inser
 `INFERNIX_RTX_PLE_PACK_CLOCK=0` restores the way-major sparse layout at the same capacity.
 
 Installing the lead reader selects the 16-worker pool for the volume, including paired work.
-With `INFERNIX_RTX_PLE_LEAD_POOL=0` or without a lead reader, a slow probe, incomplete or failed
-walk, or slow automatic AIO group still selects the pool until the volume closes. Until then,
-`INFERNIX_RTX_PLE_HYBRID=1` uses one monitored AIO issuer for warm groups of 1–63 blocks.
-Larger groups and reads during warming use the pool. Hybrid off permits split AIO before selection.
-`SSD_pool_reason` records the first reason. Automatic issue never retries AIO after selection.
+With `INFERNIX_RTX_PLE_LEAD_POOL=0` or without a lead reader, a slow probe or an incomplete or
+failed walk selects the pool until the volume closes. Otherwise `INFERNIX_RTX_PLE_HYBRID=1` uses
+one monitored AIO issuer for warm decode groups of 1–23 blocks (`INFERNIX_RTX_PLE_POOL_MIN`,
+default 24, 2 through 64). Larger groups, prompt scans and reads during warming use the pool and
+are never monitored. A slow monitored group (above `INFERNIX_RTX_PLE_AIO_STALL_US`, default 2000,
+plus 40 µs per block) selects the pool for a bounded cooldown (`INFERNIX_RTX_PLE_AIO_COOLDOWN_MS`,
+default 10000, at most 3600000). A spike within two windows of the previous one doubles the window,
+up to 16 times the base; an isolated spike starts again from the base. Afterwards warm groups
+return to AIO. `INFERNIX_RTX_PLE_AIO_COOLDOWN_MS=0` restores the lifetime latch. Hybrid off permits
+split AIO before selection. `SSD_pool_reason` reports a lifetime reason, `stall` during a cooldown,
+else `none`; `SSD_aio_stalls` counts every slow monitored group.
 Set `INFERNIX_RTX_PLE_PREAD_THREADS=0` for AIO or 8 through 16 to force
 that many positional read workers. `INFERNIX_RTX_PLE_LOOKAHEAD=0` disables the next prompt
 window hint. At lane release the Info line separates demand reads, speculative warming, early

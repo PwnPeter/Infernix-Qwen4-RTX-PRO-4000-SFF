@@ -4,8 +4,10 @@
 #include "ops/qsa/qsa_select.h"
 
 #include "ops/qsa/page_spaces.cuh"
+#include "ops/qsa/score_map.cuh"
 
 #include "core/device.h"
+#include "core/ssd_weights.h"
 #include "core/paged_kv_cache.h"
 #include "core/pdl.cuh"
 #include "ops/common/memory.cuh"
@@ -20,6 +22,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 
 namespace infernix::ops::detail {
@@ -38,7 +41,6 @@ constexpr int kScoreWarps       = kScoreThreads / 32;
 constexpr int kScoreCtasPerSm   = 2;
 constexpr int kScoreStepBlocks  = 8;
 constexpr int kScoreHeadSlots   = 4;  // index heads (1..4; unused slots hold zero queries)
-constexpr int kScoreTileColumns = 16; // columns of one row scored from one key read
 static_assert(kScoreStepBlocks * kScoreHeadSlots == 32);
 
 // Selection.
@@ -53,12 +55,6 @@ constexpr int kSliceBlocks       = 4096; // selection: blocks per CTA at the lar
 constexpr int kWalkBatch         = 4;    // 128-score chunks each warp keeps in flight
 static_assert(kScoreBins == 4 * kSelectThreads, "find_score_bin gives each thread four bins");
 
-struct ScoreTiles {
-    std::int32_t count = 0;
-    std::uint8_t first[kQsaSelectGroupColumns];   // first column, counted from the group's first
-    std::uint8_t columns[kQsaSelectGroupColumns]; // 1..kScoreTileColumns, all of one row
-};
-static_assert(kQsaSelectGroupColumns <= 256, "ScoreTiles stores group-relative columns in bytes");
 
 // ------------------------------------------------------------------------------------- scoring
 
@@ -470,8 +466,6 @@ __global__ void __launch_bounds__(kWideThreads, kWideCtasPerSm)
 // Each CTA walks a persistent work-map of (query tile, 64-key block) jobs, staging 64 pooled BF16
 // keys with cp.async into bank-conflict-free swizzled shared memory and scoring 4 queries x 4 heads
 // per 16 MMA rows with FP32 accumulation.
-constexpr int kMmaKeyTile  = 64;
-constexpr int kMmaMaxTiles = 64; // at width >= 4, a 128-column pass has at most 34 row tiles
 
 __device__ __forceinline__ void cp_async_cg_l2_retain_16(void* smem_dst, const void* gmem_src) {
     std::uint64_t policy;
@@ -481,34 +475,13 @@ __device__ __forceinline__ void cp_async_cg_l2_retain_16(void* smem_dst, const v
                  : "r"(smem_addr(smem_dst)), "l"(gmem_src), "l"(policy));
 }
 
-template <int Capacity>
-struct MmaWorkMap {
-    static_assert(Capacity % 32 == 0);
-    int length[Capacity];
-    int prefix[Capacity + 1];
-    int groups;
-
-    __device__ __forceinline__ int group_for(int job) const {
-        int lo = 0, hi = groups;
-        while (lo + 1 < hi) {
-            const int mid = (lo + hi) >> 1;
-            if (prefix[mid] <= job) {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        return lo;
-    }
-};
-
-template <int Tile, bool Vector, int Stages, bool RetainKeys = false>
+template <int Tile, bool Vector, int Stages, bool RetainKeys, class Tiles>
 __global__ void __launch_bounds__(Tile > 16 ? Tile * 8 : 128)
     qsa_score_mma_kernel(const bf16* index_q, int index_heads, const bf16* pooled,
                          const std::int32_t* __restrict__ tables, int table_stride,
                          const std::int32_t* __restrict__ table_rows, const std::int32_t* __restrict__ positions,
                          const SpeculativeTreeRow* __restrict__ trees, int width, int ratio, int top_blocks,
-                         int group_begin, int group_columns, const ScoreTiles tiles, float* __restrict__ scores,
+                         int group_begin, int group_columns, const Tiles tiles, float* __restrict__ scores,
                          int score_stride, std::uint32_t* __restrict__ clear, int clear_words, QsaPageSpaces spaces) {
     constexpr int Threads   = Tile > 16 ? Tile * 8 : 128;
     constexpr int KeyGroups = Tile > 16 ? 1 : 16 / Tile;
@@ -519,14 +492,12 @@ __global__ void __launch_bounds__(Tile > 16 ? Tile * 8 : 128)
 
     pdl::enter_streaming();
     const int tid = static_cast<int>(threadIdx.x);
-    if (clear != nullptr) {
-        const int total_threads = static_cast<int>(gridDim.x) * Threads;
-        const int global_tid    = static_cast<int>(blockIdx.x) * Threads + tid;
-        for (int i = global_tid; i < clear_words; i += total_threads) { clear[i] = 0; }
-    }
 
-    __shared__ MmaWorkMap<kMmaMaxTiles> jobs;
-    __shared__ int col_blocks[kQsaSelectGroupColumns];
+    // At most two tiles of at most Tile columns each: 2 * Tile live columns.
+    constexpr bool Compact = std::is_same_v<Tiles, ScorePair>;
+    static_assert(Compact || std::is_same_v<Tiles, ScoreTiles>);
+    __shared__ MmaWorkMap<Compact ? 2 : kMmaMaxTiles> jobs;
+    __shared__ int col_blocks[Compact ? 2 * Tile : kQsaSelectGroupColumns];
     extern __shared__ __align__(1024) bf16 pipe_keys[];
 
     int my_blocks = 0;
@@ -538,36 +509,65 @@ __global__ void __launch_bounds__(Tile > 16 ? Tile * 8 : 128)
         pdl::trigger_dependents();
         return;
     }
-    if (tid < tiles.count) {
-        const int c0 = tiles.first[tid], nc = tiles.columns[tid];
-        int tile_max = 0;
-        for (int c = 0; c < nc; ++c) { tile_max = max(tile_max, col_blocks[c0 + c]); }
-        jobs.length[tid] = tile_max;
+    // Every CTA votes over the entire pass with the same positions as
+    // qsa_select_global_kernel, whose dense columns (n <= top_blocks) return
+    // before reading a histogram or arrival count. A dense pass therefore
+    // skips the clear; one sparse column keeps the full cooperative clear,
+    // including the share of CTAs with no subsequent scoring job.
+    if (clear != nullptr) {
+        const int total_threads = static_cast<int>(gridDim.x) * Threads;
+        const int global_tid    = static_cast<int>(blockIdx.x) * Threads + tid;
+        for (int i = global_tid; i < clear_words; i += total_threads) { clear[i] = 0; }
     }
-    __syncthreads();
-    if (tid < 32) {
-        int carry = 0;
-#pragma unroll
-        for (int part = 0; part < kMmaMaxTiles / 32; ++part) {
-            const int g   = part * 32 + tid;
-            const int n_b = g < tiles.count ? jobs.length[g] : 0;
-            int sum       = n_b > top_blocks ? (n_b + kMmaKeyTile - 1) / kMmaKeyTile : 0;
-#pragma unroll
-            for (int shift = 1; shift < 32; shift <<= 1) {
-                const int x = __shfl_up_sync(kFullMask, sum, shift);
-                if (tid >= shift) { sum += x; }
-            }
-            if (g < tiles.count) { jobs.prefix[g + 1] = carry + sum; }
-            carry += __shfl_sync(kFullMask, sum, 31);
+    if constexpr (Compact) {
+        // At most two row fragments, each at most Tile <= 64 columns. Warp zero reduces
+        // their live lengths directly (actual positions, including non-monotone trees and
+        // packed tails) without a 64-entry prefix scan or intermediate CTA barrier.
+        if (tid < 32) {
+            const auto maximum = [&](int group) {
+                const int start = tiles.start(group), n = tiles.size(group);
+                int value = tid < n ? col_blocks[start + tid] : 0;
+                if constexpr (Tile > 32) {
+                    if (tid + 32 < n) { value = max(value, col_blocks[start + tid + 32]); }
+                }
+                return __reduce_max_sync(kFullMask, value);
+            };
+            const int a = maximum(0);
+            const int b = tiles.right ? maximum(1) : 0;
+            if (tid == 0) { jobs.compact(tiles.right ? 2 : 1, a, b, top_blocks); }
         }
-        if (tid == 0) {
-            jobs.prefix[0] = 0;
-            jobs.groups    = tiles.count;
+    } else {
+        if (tid < tiles.count) {
+            const int c0 = tiles.first[tid], nc = tiles.columns[tid];
+            int tile_max = 0;
+            for (int c = 0; c < nc; ++c) { tile_max = max(tile_max, col_blocks[c0 + c]); }
+            jobs.length[tid] = tile_max;
+        }
+        __syncthreads();
+        if (tid < 32) {
+            int carry = 0;
+#pragma unroll
+            for (int part = 0; part < kMmaMaxTiles / 32; ++part) {
+                const int g   = part * 32 + tid;
+                const int n_b = g < tiles.count ? jobs.length[g] : 0;
+                int sum       = n_b > top_blocks ? (n_b + kMmaKeyTile - 1) / kMmaKeyTile : 0;
+#pragma unroll
+                for (int shift = 1; shift < 32; shift <<= 1) {
+                    const int x = __shfl_up_sync(kFullMask, sum, shift);
+                    if (tid >= shift) { sum += x; }
+                }
+                if (g < tiles.count) { jobs.prefix[g + 1] = carry + sum; }
+                carry += __shfl_sync(kFullMask, sum, 31);
+            }
+            if (tid == 0) {
+                jobs.prefix[0] = 0;
+                jobs.groups    = tiles.count;
+            }
         }
     }
     __syncthreads();
 
-    const int total = jobs.prefix[jobs.groups];
+    const int total = jobs.prefix[Compact ? 2 : jobs.groups];
     if (static_cast<int>(blockIdx.x) >= total) {
         pdl::trigger_dependents();
         return;
@@ -580,7 +580,7 @@ __global__ void __launch_bounds__(Tile > 16 ? Tile * 8 : 128)
 
     auto stage = [&](int job, int buffer) {
         const int group           = jobs.group_for(job);
-        const int c0              = tiles.first[group];
+        const int c0              = tiles.start(group);
         const int row_idx         = (group_begin + c0) / width;
         const std::int32_t* table = tables + static_cast<std::int64_t>(table_rows[row_idx]) * table_stride;
         const int g0              = (job - jobs.prefix[group]) * kMmaKeyTile;
@@ -623,7 +623,7 @@ __global__ void __launch_bounds__(Tile > 16 ? Tile * 8 : 128)
         const int buffer = Stages == 2 ? (step_job & 1) : 0;
         if constexpr (Stages == 1) { stage(job, buffer); }
         if (group != previous) {
-            const int c0 = tiles.first[group], nc = tiles.columns[group];
+            const int c0 = tiles.start(group), nc = tiles.size(group);
 #pragma unroll
             for (int half = 0; half < 2; ++half) {
                 const int row         = (warp / KeyGroups) * 16 + (lane >> 2) + half * 8;
@@ -1096,21 +1096,6 @@ Layout layout(const QsaGeometry& g, std::int32_t columns, std::int32_t max_conte
     return l;
 }
 
-ScoreTiles score_tiles(std::int32_t begin, std::int32_t columns, std::int32_t width,
-                       std::int32_t max_tile_cols = kScoreTileColumns) {
-    ScoreTiles tiles;
-    for (std::int32_t c = 0; c < columns;) {
-        const std::int32_t t       = begin + c;
-        const std::int32_t row_end = (t / width + 1) * width;
-        const std::int32_t n       = std::min({max_tile_cols, columns - c, row_end - t});
-        tiles.first[tiles.count]   = static_cast<std::uint8_t>(c);
-        tiles.columns[tiles.count] = static_cast<std::uint8_t>(n);
-        ++tiles.count;
-        c += n;
-    }
-    return tiles;
-}
-
 template <int Tile, bool Vector, int Stages, bool RetainKeys = false>
 void launch_mma_score_impl(int workers, cudaStream_t stream, const bf16* index, int index_heads,
                            const bf16* pooled, const std::int32_t* tables, int table_stride,
@@ -1121,11 +1106,20 @@ void launch_mma_score_impl(int workers, cudaStream_t stream, const bf16* index, 
                            const QsaPageSpaces& spaces) {
     constexpr int Threads          = Tile > 16 ? Tile * 8 : 128;
     constexpr std::size_t SmemSize = static_cast<std::size_t>(Stages) * kMmaKeyTile * kIndexDim * sizeof(bf16);
-    CUDA_CHECK(pdl::launch_consumer(
-        {dim3(static_cast<unsigned>(workers)), dim3(Threads), SmemSize, stream},
-        qsa_score_mma_kernel<Tile, Vector, Stages, RetainKeys>, index, index_heads, pooled, tables,
-        table_stride, rows, positions, trees, width, ratio, top_blocks, begin, n, tiles, scores, score_stride,
-        pass_state, pass_clear_words, spaces));
+    const auto launch = [&]<class Tiles>(const Tiles& map) {
+        CUDA_CHECK(pdl::launch_consumer(
+            {dim3(static_cast<unsigned>(workers)), dim3(Threads), SmemSize, stream},
+            qsa_score_mma_kernel<Tile, Vector, Stages, RetainKeys, Tiles>, index, index_heads, pooled, tables,
+            table_stride, rows, positions, trees, width, ratio, top_blocks, begin, n, map, scores, score_stride,
+            pass_state, pass_clear_words, spaces));
+    };
+    // INFERNIX_RTX_QSA_MAP: one or two contiguous row tiles launch with the 8-byte pair
+    // descriptor, a 2-entry work map and 2 * Tile shared columns.
+    if (tiles.compact_map) {
+        launch(tiles.pair());
+    } else {
+        launch(tiles);
+    }
 }
 
 template <bool Vector>
@@ -1776,7 +1770,9 @@ void qsa_select(const Tensor& index_q, const Tensor& pooled_pages, const QsaBatc
                                                       : 128;
             // launch_mma_score dispatches Tile <= 64 (max 512 threads/CTA); split wider passes into
             // 64-column tiles so every column in the group is scored.
-            const ScoreTiles mma_tiles = score_tiles(begin, n, batch.width, std::min(tile, 64));
+            ScoreTiles mma_tiles = score_tiles(begin, n, batch.width, std::min(tile, 64));
+            static const bool compact_map = rtx_feature("INFERNIX_RTX_QSA_MAP");
+            mma_tiles.compact_map = compact_map && mma_tiles.count <= 2;
             if (mma_tiles.count <= kMmaMaxTiles) {
                 const int mma_key_tiles = std::max(1, ceil_div(max_blocks + 1, kMmaKeyTile));
                 const int mma_columns   = mma_key_tiles * kMmaKeyTile;

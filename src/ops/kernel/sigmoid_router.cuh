@@ -50,7 +50,7 @@ __global__ void sigmoid_router_scores_kernel(const __nv_bfloat16* __restrict__ x
 // decode/verify batches (`kToks` in {1, 2, 3, 4, 8, 16}). Activations `x` stay hot in L1/L2 via
 // __ldg while `gate` streams 2x-unrolled ld.global.cs.v4.u32 with zero SMEM / barrier overhead.
 template <int kWarps, int kToks>
-__global__ void __launch_bounds__(kWarps * 32, (kToks > 8) ? 6 : ((kToks > 4) ? 10 : 16))
+__global__ void __launch_bounds__(kWarps * 32, (kToks > 8) ? 6 : ((kToks > 4) ? 8 : 16))
     sigmoid_router_scores_vec_kernel(const __nv_bfloat16* x_arg,
                                      const __nv_bfloat16* __restrict__ gate,
                                      float* __restrict__ scores, std::int32_t k,
@@ -376,12 +376,15 @@ __global__ void __launch_bounds__(128)
     std::int32_t ci0, ci1;
     load_cand(lane, cv0, ci0, cs0);
     load_cand(lane + 32, cv1, ci1, cs1);
+    __syncwarp();
 
     const std::int32_t eff_out = (out_topk > 0 && out_topk <= topk) ? out_topk : topk;
     std::int32_t* dst_idx      = idx + static_cast<std::int64_t>(t) * eff_out;
     float* dst_wt              = wt + static_cast<std::int64_t>(t) * eff_out;
-    std::int32_t picked_id[10];
-    float raw_sc[10];
+    // Reuse dead s_wi[0]/s_ws[0] in shared memory (only warp 0 is live after line 358
+    // and all 32 lanes finished reading candidates above) to eliminate 80 B stack spill.
+    std::int32_t* const picked_id = s_wi[0];
+    float* const raw_sc           = s_ws[0];
     float sum = 0.0F;
 
     for (std::int32_t j = 0; j < topk; ++j) {

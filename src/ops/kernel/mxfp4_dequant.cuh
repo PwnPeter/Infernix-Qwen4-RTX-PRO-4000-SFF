@@ -10,9 +10,13 @@
 namespace infernix::ops {
 
 __device__ __forceinline__ float e2m1_value(unsigned code) {
-    constexpr float kLut[16] = {0.0F, 0.5F, 1.0F, 1.5F, 2.0F, 3.0F, 4.0F, 6.0F,
-                                -0.0F, -0.5F, -1.0F, -1.5F, -2.0F, -3.0F, -4.0F, -6.0F};
-    return kLut[code & 15U];
+    // Exact IEEE-754 E2M1 decode without a dynamic-indexed stack LUT (0 B local spill).
+    const unsigned mag = code & 7U;
+    const unsigned e   = mag >> 1U;
+    const unsigned m   = mag & 1U;
+    const std::uint32_t abs_bits =
+        (e == 0U) ? (m ? 0x3F000000U : 0U) : (((126U + e) << 23U) | (m << 22U));
+    return __uint_as_float(((code & 8U) << 28U) | abs_bits);
 }
 
 // One thread writes eight contiguous BF16 values (16 bytes): one 4-byte code word (8 nibbles of
@@ -33,6 +37,7 @@ __global__ void mxfp4_dequant_kernel(const std::uint8_t* __restrict__ codes,
     const std::uint8_t e = scales[((row >> 4) * groups + group) * 16 + (row & 15)];
     const float scale = ldexpf(1.0F, static_cast<int>(e) - 127);
     __nv_bfloat162 values[4];
+#pragma unroll
     for (int i = 0; i < 4; ++i) {
         const unsigned byte = (word >> (8 * i)) & 0xFFU;
         values[i] = __floats2bfloat162_rn(e2m1_value(byte & 15U) * scale,
