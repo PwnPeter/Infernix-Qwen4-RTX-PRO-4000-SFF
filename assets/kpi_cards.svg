@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 292" width="960" height="292" role="img" aria-labelledby="title" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
-  <title id="title">Qwen4 35B A3B on NVIDIA RTX PRO 4000 Blackwell SFF: v1.1.0 key performance highlights</title>
+  <title id="title">Qwen4 35B A3B on NVIDIA RTX PRO 4000 Blackwell SFF (432 GB/s): v1.1 key performance highlights</title>
   <defs>
     <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
       <stop offset="0" stop-color="#76B900"/>
@@ -26,18 +26,18 @@
   <!-- Qwen pinwheel -->
   <rect x="80" y="23" width="42" height="42" rx="10" fill="#131129" stroke="#818cf8" stroke-opacity=".5" stroke-width="1.25"/>
   <path transform="translate(88.22 31) scale(1.0833)" fill="url(#qwen)" d="M19.713 2.825h-5.907c0-.251-.066-.503-.196-.728L12.819.728A1.46 1.46 0 0 0 11.559 0h-1.58c-.52 0-1 .275-1.26.728l-2.42 4.19a1.45 1.45 0 0 0 0 1.453l.791 1.37c.26.448.74.727 1.26.727h11.36c.52 0 1-.275 1.26-.728l.79-1.37a1.45 1.45 0 0 0 0-1.451l-.79-1.37a1.46 1.46 0 0 0-1.26-.728zM.195 9.905l2.951 5.115a1.46 1.46 0 0 0-.531.531l-.791 1.37a1.45 1.45 0 0 0 0 1.452l.79 1.37c.26.448.74.727 1.26.727h4.84c.52 0 1-.275 1.26-.728l.79-1.37a1.45 1.45 0 0 0 0-1.451L5.086 7.083a1.46 1.46 0 0 0-1.26-.728h-1.58c-.52 0-1 .276-1.26.728l-.79 1.37a1.45 1.45 0 0 0 0 1.452m15.888 13.367 2.951-5.115c.217.125.469.196.728.196h1.582c.52 0 1-.275 1.26-.728l.79-1.37a1.45 1.45 0 0 0 0-1.451l-2.42-4.191a1.46 1.46 0 0 0-1.259-.728h-1.582c-.52 0-1 .276-1.259.728l-5.678 9.838a1.45 1.45 0 0 0 0 1.452l.79 1.37c.26.448.74.727 1.26.727h1.582c.52 0 1-.275 1.26-.728z"/>
-  <text x="138" y="41" font-size="20" font-weight="700" fill="#f0f6fc">Qwen4 35B A3B<tspan fill="#6e7681"> · </tspan>v1.1.0 Inference Highlights</text>
-  <text x="138" y="61" font-size="12.5" font-weight="500" fill="#8b949e">SM 12.0a C++20/CUDA engine · GDN_CONTROL ON + ScorePair QSA + Hybrid libaio PLE</text>
+  <text x="138" y="41" font-size="20" font-weight="700" fill="#f0f6fc">Qwen4 35B A3B<tspan fill="#6e7681"> · </tspan>v1.1 Inference Highlights</text>
+  <text x="138" y="61" font-size="12.2" font-weight="500" fill="#8b949e">432 GB/s GDDR7 ECC · 70 W stock (capped to 60 W) · GDN_CONTROL ON + ScorePair QSA</text>
 
   <!-- Status -->
   <rect x="742" y="29" width="190" height="30" rx="15" fill="#0f2922" stroke="#34d399" stroke-opacity=".5"/>
   <circle cx="761" cy="44" r="7" fill="#34d399"/>
   <path d="M757.8 44.2l2.3 2.3 4.2-4.6" fill="none" stroke="#0f2922" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
-  <text x="775" y="48.4" font-size="12.5" font-weight="600" fill="#a7f3d0">v1.1.0 · 38/38 Tests</text>
+  <text x="775" y="48.4" font-size="12.5" font-weight="600" fill="#a7f3d0">v1.1.1 · 38/38 Tests</text>
 
   <!-- Hardware disclosure -->
   <rect x="28" y="80" width="904" height="34" rx="9" fill="#161b22" stroke="#30363d"/>
-  <text x="480" y="101.2" text-anchor="middle" font-size="11.6" font-weight="500" fill="#c9d1d9"><tspan font-weight="600" fill="#a3e635">NVIDIA RTX PRO 4000 Blackwell SFF</tspan><tspan fill="#6e7681"> · </tspan><tspan font-weight="600" fill="#f0f6fc">60W / 2,100 MHz Cap (900 MHz warm)</tspan> vs 70W / 3,090 MHz<tspan fill="#6e7681"> · </tspan>Vision 1.20s<tspan fill="#6e7681"> · </tspan>Stock Seccomp</text>
+  <text x="480" y="101.2" text-anchor="middle" font-size="11.4" font-weight="500" fill="#c9d1d9"><tspan font-weight="600" fill="#a3e635">RTX PRO 4000 Blackwell SFF</tspan><tspan fill="#6e7681"> · </tspan><tspan font-weight="600" fill="#f0f6fc">432 GB/s GDDR7 ECC · 60 W cap (900 MHz warm)</tspan> vs 70 W stock<tspan fill="#6e7681"> · </tspan>Vision 1.20s<tspan fill="#6e7681"> · </tspan>Stock Seccomp</text>
 
   <!-- KPI cards -->
   <rect x="28" y="128" width="214" height="136" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.5"/>
