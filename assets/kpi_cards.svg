@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="880" height="144" viewBox="0 0 880 144">
-  <title>Prompt 4K 6,158 tok/s &#183; Prompt 100K 5,743 tok/s &#183; Decode Code 244.9 tok/s &#183; 2&#215; 75K Context 193.6 tok/s</title>
+  <title>Prompt 100K: 5,743 tok/s &#183; Decode (1 user): 134.6 tok/s &#183; Decode (2 users): 193.3 tok/s &#183; 100K Context: 136.3 tok/s</title>
   <g fill="#161b22" stroke="#30363d" stroke-width="1">
     <rect x="0.5" y="6.5" width="207" height="131" rx="12"/>
     <rect x="224.5" y="6.5" width="207" height="131" rx="12"/>
@@ -8,22 +8,22 @@
   </g>
   <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
     <g font-size="12.5" font-weight="500" fill="#8b949e">
-      <text x="22" y="36">Prompt 4K</text>
-      <text x="246" y="36">Prompt 100K</text>
-      <text x="470" y="36">Decode Code</text>
-      <text x="694" y="36">2&#215; 75K Context</text>
+      <text x="22" y="36">Prompt 100K</text>
+      <text x="246" y="36">Decode (1 user)</text>
+      <text x="470" y="36">Decode (2 users)</text>
+      <text x="694" y="36">100K Context</text>
     </g>
-    <g font-size="32" font-weight="700" fill="#f0f6fc" letter-spacing="-0.5">
-      <text x="22" y="80">6,158<tspan dx="6" font-size="14" font-weight="500" fill="#8b949e" letter-spacing="0">tok/s</tspan></text>
-      <text x="246" y="80">5,743<tspan dx="6" font-size="14" font-weight="500" fill="#8b949e" letter-spacing="0">tok/s</tspan></text>
-      <text x="470" y="80">244.9<tspan dx="6" font-size="14" font-weight="500" fill="#8b949e" letter-spacing="0">tok/s</tspan></text>
-      <text x="694" y="80">193.6<tspan dx="6" font-size="14" font-weight="500" fill="#8b949e" letter-spacing="0">tok/s</tspan></text>
+    <g font-size="32" font-weight="700" fill="#f0f6fc">
+      <text x="22" y="80">5,743<tspan dx="6" font-size="14" font-weight="500" fill="#8b949e">tok/s</tspan></text>
+      <text x="246" y="80">134.6<tspan dx="6" font-size="14" font-weight="500" fill="#8b949e">tok/s</tspan></text>
+      <text x="470" y="80">193.3<tspan dx="6" font-size="14" font-weight="500" fill="#8b949e">tok/s</tspan></text>
+      <text x="694" y="80">136.3<tspan dx="6" font-size="14" font-weight="500" fill="#8b949e">tok/s</tspan></text>
     </g>
     <g font-size="12.5" font-weight="500">
-      <text x="22" y="112" fill="#3fb950">+31.3% vs stock</text>
-      <text x="246" y="112" fill="#3fb950">+30.2% vs stock</text>
-      <text x="470" y="112" fill="#8b949e">559.6 tok/s (2 users)</text>
-      <text x="694" y="112" fill="#3fb950">+10.0% &#183; zero bleed</text>
+      <text x="22" y="112" fill="#3fb950">6,158 tok/s at 4K</text>
+      <text x="246" y="112" fill="#3fb950">244.9 tok/s on code</text>
+      <text x="470" y="112" fill="#8b949e">193.6 tok/s (2&#215; 75K)</text>
+      <text x="694" y="112" fill="#8b949e">NVFP4 &#183; vision 1.20 s</text>
     </g>
   </g>
 </svg>
