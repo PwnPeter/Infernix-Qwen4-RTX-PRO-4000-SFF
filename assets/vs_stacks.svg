@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="880" height="376" viewBox="0 0 880 376">
   <title>Single-User Decode on RTX PRO 4000 Blackwell SFF</title>
-  <desc>Measured single-user decode tok/s on 432 GB/s RTX PRO 4000 Blackwell SFF cards, higher is better. Basalt v0.7.3 (1&#215; 70W) 310.1; This Engine &#183; Code (1&#215; 60W) 233.8; Basalt Sweep Avg (2&#215; 70W) 185.0; This Engine &#183; Prose (1&#215; 60W) 129.5; Stock Infernix &#183; Prose (1&#215; 60W) 127.0; Strata (2&#215; 70W) 84.0; llama.cpp GGUF (2&#215; 70W) 71.0.</desc>
+  <desc>Measured single-user decode tok/s on 432 GB/s RTX PRO 4000 Blackwell SFF cards, higher is better. Basalt v0.7.3 (1&#215; 70W) 310.1; This Engine &#183; Code (1&#215; 60W) 244.9; Basalt Sweep Avg (2&#215; 70W) 185.0; This Engine &#183; Prose (1&#215; 60W) 134.6; Stock Infernix &#183; Prose (1&#215; 60W) 127.0; Strata (2&#215; 70W) 84.0; llama.cpp GGUF (2&#215; 70W) 71.0.</desc>
   <rect x="0.5" y="0.5" width="879" height="375" rx="12" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
   <path d="M247.5 90V330M379.5 90V330M510.5 90V330M642.5 90V330" fill="none" stroke="#21262d" stroke-width="1"/>
   <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
@@ -22,17 +22,17 @@
       <text x="232" y="316.5" fill="#8b949e">llama.cpp GGUF (2&#215; 70W)</text>
     </g>
     <rect x="248" y="98" width="407.6" height="20" rx="4" fill="#484f58"/>
-    <rect x="248" y="132" width="307.3" height="20" rx="4" fill="#10b981"/>
+    <rect x="248" y="132" width="321.9" height="20" rx="4" fill="#10b981"/>
     <rect x="248" y="166" width="243.1" height="20" rx="4" fill="#484f58"/>
-    <rect x="248" y="200" width="170.2" height="20" rx="4" fill="#10b981"/>
+    <rect x="248" y="200" width="176.9" height="20" rx="4" fill="#10b981"/>
     <rect x="248" y="234" width="166.9" height="20" rx="4" fill="#484f58"/>
     <rect x="248" y="268" width="110.4" height="20" rx="4" fill="#484f58"/>
     <rect x="248" y="302" width="93.3" height="20" rx="4" fill="#484f58"/>
     <g font-size="12.5">
       <text x="665.6" y="112.5" fill="#c9d1d9">310.1 tok/s</text>
-      <text x="565.3" y="146.5" fill="#f0f6fc"><tspan font-weight="600" fill="#f0f6fc">233.8 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#3fb950">60W cap</tspan></text>
+      <text x="579.9" y="146.5" fill="#f0f6fc"><tspan font-weight="600" fill="#f0f6fc">244.9 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#3fb950">60W cap</tspan></text>
       <text x="501.1" y="180.5" fill="#c9d1d9">185.0 tok/s</text>
-      <text x="428.2" y="214.5" fill="#f0f6fc"><tspan font-weight="600" fill="#f0f6fc">129.5 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#3fb950">60W cap</tspan></text>
+      <text x="434.9" y="214.5" fill="#f0f6fc"><tspan font-weight="600" fill="#f0f6fc">134.6 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#3fb950">60W cap</tspan></text>
       <text x="424.9" y="248.5" fill="#c9d1d9">127.0 tok/s</text>
       <text x="368.4" y="282.5" fill="#c9d1d9">84.0 tok/s</text>
       <text x="351.3" y="316.5" fill="#c9d1d9">71.0 tok/s</text>

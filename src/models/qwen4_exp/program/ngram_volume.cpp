@@ -179,13 +179,22 @@ struct NgramVolume::MetadataWarm {
     ReadOnlyFile file;
     std::atomic<unsigned> running{workers};
     std::atomic<std::uint64_t> reads{0}, ns{0}, errors{0};
+    std::uint64_t expected;
     std::array<std::jthread, workers> threads;
+
+    // The last worker publishes ns even for cancellation. Only a complete
+    // walk makes small decode reads eligible for monitored AIO.
+    [[nodiscard]] bool ready() const noexcept {
+        return ns.load(std::memory_order_acquire) && !errors.load(std::memory_order_relaxed) &&
+               reads.load(std::memory_order_relaxed) == expected;
+    }
 
     MetadataWarm(const std::filesystem::path& path, const NgramTableConfig& table)
         : file(path, FileMapping::None) {
         const auto start = std::chrono::steady_clock::now();
         const auto header = table.header_bytes;
         const auto bytes = table.file_bytes - header;
+        expected = bytes / kMetadataStride + (bytes % kMetadataStride != 0);
         for (unsigned t = 0; t < workers; ++t) {
             threads[t] = std::jthread([this, t, start, header, bytes](std::stop_token stop) {
                 alignas(4096) std::array<std::byte, 4096> page;
@@ -218,23 +227,16 @@ NgramVolume::MetadataStats NgramVolume::metadata_stats() const noexcept {
     return {metadata_->reads.load(), ns, metadata_->errors.load()};
 }
 
-PleIssuePolicy::Path NgramVolume::dispatch(std::size_t blocks, bool scan) noexcept {
-    const bool warming = metadata_ && (!metadata_->ns.load(std::memory_order_acquire) ||
-                                       metadata_->errors.load(std::memory_order_relaxed) != 0);
-    return issue_.dispatch(blocks, warming, scan);
+PleIssuePolicy::Batch NgramVolume::dispatch(std::size_t blocks, bool solo_decode,
+                                              std::size_t history) noexcept {
+    return {issue_, blocks, solo_decode && metadata_ && metadata_->ready(), PleIssuePolicy::Clock::now(), history};
 }
 
 void NgramVolume::finish_startup() noexcept {
-    if (!metadata_) {
-        // Without a completed metadata pre-warm walk, keep automatic hybrid reads on the pool.
-        issue_.latch(PleIssuePolicy::Reason::Startup);
-        return;
-    }
-    if (!metadata_->ns.load(std::memory_order_acquire) || metadata_->errors.load(std::memory_order_relaxed)) {
-        issue_.latch(PleIssuePolicy::Reason::Startup);
-        for (auto& thread : metadata_->threads) { thread.request_stop(); }
-    }
+    // Finish the finite strided walk. A slow but complete walk still admits
+    // warm solo reads. A missing or failed walk never does.
     join_metadata();
+    if (!metadata_ || !metadata_->ready()) { issue_.disable(PleIssuePolicy::Reason::Startup); }
 }
 
 void NgramVolume::join_metadata() noexcept {
@@ -291,19 +293,22 @@ NgramVolume::NgramVolume(const std::filesystem::path& path, const NgramTableConf
             issue_ = PleIssuePolicy(PleIssuePolicy::Mode::Pread);
         } else {
             const bool hybrid = rtx_feature("INFERNIX_RTX_PLE_HYBRID");
-            // Wave 12: decode bursts of 24+ blocks use the pool; 1..23 stay on monitored AIO.
-            const auto pool_min = hybrid ? ssd_unsigned("INFERNIX_RTX_PLE_POOL_MIN", PleIssuePolicy::kHybridPoolMin,
-                                                        kInFlight)
-                                         : kInFlight;
+            const auto pool_min = ssd_unsigned("INFERNIX_RTX_PLE_POOL_MIN", PleIssuePolicy::kBurst,
+                                               PleIssuePolicy::kBurst);
             const auto stall_us = ssd_unsigned("INFERNIX_RTX_PLE_AIO_STALL_US", 2000, 100000000);
-            // 0 restores the Wave 11 lifetime Stall latch.
-            const auto cooldown_ms = ssd_unsigned("INFERNIX_RTX_PLE_AIO_COOLDOWN_MS",
-                                                  PleIssuePolicy::kStallCooldownMs, 3600000);
             if (pool_min < 2 || stall_us < 50) {
                 throw std::invalid_argument("PLE readers require POOL_MIN >= 2 and AIO_STALL_US >= 50");
             }
-            issue_ = PleIssuePolicy(hybrid ? PleIssuePolicy::Mode::Hybrid : PleIssuePolicy::Mode::Auto,
-                                    pool_min, stall_us, cooldown_ms);
+            auto settings = PleIssuePolicy::defaults;
+            const auto ms = ssd_unsigned("INFERNIX_RTX_PLE_AIO_COOLDOWN_MS", settings.cooldown.count(), 3600000);
+            if (!ms) { throw std::invalid_argument("PLE AIO cooldown must be positive"); }
+            settings.cooldown = std::chrono::milliseconds(ms);
+            settings.rounds = static_cast<unsigned>(
+                ssd_unsigned("INFERNIX_RTX_PLE_AIO_COOLDOWN_ROUNDS", settings.rounds, 1000000));
+            settings.long_pool_from =
+                ssd_unsigned("INFERNIX_RTX_PLE_LONG_POOL_FROM", settings.long_pool_from, 0x7fffffff);
+            issue_ = PleIssuePolicy(hybrid ? PleIssuePolicy::Mode::Hybrid : PleIssuePolicy::Mode::Split,
+                                    pool_min, stall_us, settings);
         }
     }
     defer_admit_ = rtx_feature("INFERNIX_RTX_PLE_DEFER_ADMIT");
@@ -418,7 +423,7 @@ NgramVolume::NgramVolume(const std::filesystem::path& path, const NgramTableConf
         try { metadata_ = std::make_unique<MetadataWarm>(path, table); }
         // A failed warm is recoverable, but it gives us no reason to
         // expect metadata to be hot on the first foreground submission.
-        catch (...) { issue_.latch(PleIssuePolicy::Reason::Startup); }
+        catch (...) { issue_.disable(PleIssuePolicy::Reason::Startup); }
     }
 }
 
@@ -518,9 +523,9 @@ NgramVolume::Counters NgramVolume::read_traffic(std::size_t first, std::size_t c
 
 void NgramVolume::reserve_lead(AnchorRead& lead) {
     reserve_anchors(lead);
-    // Warm-safe Hybrid: confirmed leads use monitored AIO once MetadataWarm succeeds. A slow
-    // group selects ReaderPool for the bounded stall cooldown. Opt-in =1 restores W10 pool-only.
-    if (rtx_feature("INFERNIX_RTX_PLE_LEAD_POOL", false)) { issue_.latch(PleIssuePolicy::Reason::Lead); }
+    // Confirmed leads always take the pool in automatic mode. The explicit
+    // control extends that choice to the whole volume, as in Wave 10.
+    if (rtx_feature("INFERNIX_RTX_PLE_LEAD_POOL", false)) { issue_.disable(PleIssuePolicy::Reason::Lead); }
 }
 
 void NgramVolume::reserve_anchors(AnchorRead& early) const {
@@ -532,7 +537,7 @@ void NgramVolume::reserve_anchors(AnchorRead& early) const {
 }
 
 void NgramVolume::start_anchors(AnchorRead& early, detail::PleReader& reader, std::span<const std::uint32_t> rows,
-                                AnchorMode mode, const AnchorRead* exclude) {
+                                PleReadContext context, AnchorMode mode, const AnchorRead* exclude) {
     if (early.work_ && !early.hinted_) { throw std::logic_error("anchor read already in flight"); }
     const bool hint = mode == AnchorMode::Ahead;
     if (mode == AnchorMode::Lead && early.hinted_) { throw std::logic_error("anchor ring used for a lead"); }
@@ -588,27 +593,25 @@ void NgramVolume::start_anchors(AnchorRead& early, detail::PleReader& reader, st
     }
     static_assert(AnchorRead::capacity <= kInFlight);
     if (early.storage_.empty()) { early.ring_ = ring_; early.owner_ = this; }
-    const auto path = dispatch(n);
-    early.pread_ = path == PleIssuePolicy::Path::Pread;
+    const bool solo_anchor = context.lanes == 1 && mode != AnchorMode::Lead;
     early.work_.emplace(reader);
-    early.work_->run([this, &early, path] {
+    early.work_->run([this, &early, solo_anchor, context] {
         try {
-            const auto start = std::chrono::steady_clock::now();
+            auto batch = dispatch(early.size_, solo_anchor, context.history);
+            early.pread_ = batch.path() == PleIssuePolicy::Path::Pread;
             const auto bytes = table_.block_bytes;
             // One destination per offset. The ring survives through the
             // join, including for previously unknown rows in the same block.
             const std::span offsets(early.offsets_.data(), early.size_);
             if (early.pread_) { read_parallel(offsets, early.ring_, {}); }
             else { file_.read_direct_blocks(offsets, bytes, {early.ring_, early.capacity * bytes}, {}); }
-            early.elapsed_ = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now() - start).count();
-            issue_.complete(path, early.size_, early.elapsed_);
+            early.elapsed_ = batch.finish();
         } catch (...) { early.error_ = std::current_exception(); }
     });
 }
 
 void NgramVolume::read_rows(std::span<const std::uint32_t> rows, std::span<std::byte> out, PleAccess access,
-                            AnchorRead* early, AnchorRead* lead, Admission* after_gate) {
+                            PleReadContext context, AnchorRead* early, AnchorRead* lead, Admission* after_gate) {
     ++generation_;
     if (after_gate) { after_gate->owner_ = nullptr; }
     const bool has_anchor = early && early->work_, has_lead = lead && lead->work_;
@@ -617,9 +620,8 @@ void NgramVolume::read_rows(std::span<const std::uint32_t> rows, std::span<std::
         (has_lead && (lead == early || lead->hinted_ || lead->owner_ != this))) {
         throw std::logic_error("early PLE read must match a validated demand on the same volume");
     }
-    const bool split_tail = split_aio_ && access == PleAccess::Decode;
-    // Prompt scans are bursts even when GPU filtering leaves few misses: pool, never monitored AIO.
-    const bool scan = access == PleAccess::Scan;
+    // Host Clock protection must not change the I/O classification.
+    const bool solo_decode = access == PleAccess::Decode && context.lanes == 1;
     if (!protect_decode_) { access = PleAccess::Ordinary; }
     const std::uint8_t hit_bits = access == PleAccess::Decode ? 1U | kDemandBit : 1U;
     if (out.size() != rows.size() * table_.row_bytes) {
@@ -759,10 +761,11 @@ void NgramVolume::read_rows(std::span<const std::uint32_t> rows, std::span<std::
         pending = scattered_offsets_;
     }
     const auto count = pending.size();
-    const auto path = dispatch(count, scan);
-    const bool pread = path == PleIssuePolicy::Path::Pread;
-    const auto issuers = split_tail ? issue_.tail_issuers(count) : 1;
-    const auto issue_start = std::chrono::steady_clock::now();
+    // A wide demand remains a burst even if early reads covered all but
+    // a few blocks. Only the outstanding offsets are submitted and charged.
+    auto batch = dispatch(count, solo_decode && !issue_.burst(blocks), context.history);
+    const bool pread = batch.path() == PleIssuePolicy::Path::Pread;
+    const auto issuers = split_aio_ ? issue_.tail_issuers(batch.path(), count) : 1;
     if (pread) {
         read_parallel(pending, parallel_ring_, [&](std::size_t b, std::span<const std::byte> block) {
             gather(split ? scattered_blocks_[b] : b, block);
@@ -795,9 +798,7 @@ void NgramVolume::read_rows(std::span<const std::uint32_t> rows, std::span<std::
         file_.read_direct_blocks(pending, table_.block_bytes, {parallel_ring_, kInFlight * table_.block_bytes},
             [&](std::size_t b, std::span<const std::byte> block) { gather(split ? scattered_blocks_[b] : b, block); });
     }
-    const auto issue_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now() - issue_start).count();
-    issue_.complete(path, count, issue_ns);
+    batch.finish();
     const auto join_group = [&](AnchorRead& group, const auto& indices, bool first_draft) {
         const auto join = std::chrono::steady_clock::now();
         group.work_.reset();
@@ -1133,8 +1134,8 @@ NgramVolume::ReadProbe NgramVolume::probe_reads(std::size_t reads, double max_se
     ReadProbe probe;
     if (resident_ || table_.blocks == 0 || reads == 0) { return probe; }
     // A different set of blocks each start, so the drive's own cache cannot answer the same ones.
-    // Respect ongoing warming and the selected issuer from the very
-    // first wave. The diagnostic never samples a latched volume with AIO.
+    // This diagnostic is not a decode. A cold pool sample cannot disable
+    // future AIO or charge the foreground stall counter.
     std::uint64_t state = static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) | 1U;
     std::array<std::uint64_t, kInFlight> batch_offsets{};
     const auto start = std::chrono::steady_clock::now();
@@ -1145,17 +1146,13 @@ NgramVolume::ReadProbe NgramVolume::probe_reads(std::size_t reads, double max_se
             batch_offsets[i] = table_.header_bytes + (state >> 33U) % table_.blocks * table_.block_bytes;
         }
         const std::span offsets(batch_offsets.data(), batch);
-        const bool warming = metadata_ && !metadata_->ns.load(std::memory_order_acquire);
-        const auto wave_start = std::chrono::steady_clock::now();
-        if (issue_.dispatch(batch, warming) == PleIssuePolicy::Path::Pread) {
+        auto probe_batch = dispatch(batch, false);
+        if (probe_batch.path() == PleIssuePolicy::Path::Pread) {
             read_parallel(offsets, ring_, {});
         } else {
             file_.read_direct_blocks(offsets, table_.block_bytes, {ring_, batch * table_.block_bytes}, {});
         }
-        const auto wave_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now() - wave_start).count();
-        // Do not latch Startup against pre-warmed btrfs metadata while MetadataWarm is still walking.
-        if (!warming) { issue_.observe_probe(batch, wave_ns); }
+        probe_batch.finish();
         probe.reads += batch;
         probe.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
         if (probe.seconds >= max_seconds) { break; }

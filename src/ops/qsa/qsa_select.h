@@ -24,12 +24,14 @@
 //      FP32 pipes, a thread forms all 32 lane partials of its 16 dots and adds them in the
 //      butterfly's tree (leaves in bit-reversed lane order), so its scores are the same bits.
 //   2. the selection, an exact radix select over the 64-bit (score, lower-id-first) order key
-//      (ops/common/score_id_order.cuh): a 2048-bin histogram of the scores' bits [30:20] finds the
+//      (ops/common/score_id_order.cuh): a histogram of score bits [30:20] (2048 bins,
+//      or 512 with monotone tail coalescing on the SSD profile) finds the
 //      bin holding the top-th score; scores above it are selected, the bin's blocks are
 //      candidates, and an 8-bit radix select over the candidates' 64-bit keys gives the threshold
 //      key (a fallback runs the same select over the column when the bin exceeds the candidate
-//      buffer). CTAs split each column, add their histograms into a global one and the last arriving
-//      CTA finishes the column (linear_topk's split-and-merge structure). An 8-CTA cluster per
+//      buffer). Each column selects the live subset of its captured grid from the current position.
+//      Up to 4096 blocks use a local histogram. With more than one live CTA, they merge histograms
+//      globally and the last arriving CTA finishes the column. An 8-CTA cluster per
 //      column exchanging its state through distributed shared memory was measured and dropped
 //      (design §19.3.6 item 2, step Q2: slower at every context). A sampled-floor route without
 //      the histogram pass (arXiv 2609.08450) measured flat at 64K, removed 2026-10-28.
@@ -68,7 +70,9 @@ void qsa_select(const Tensor& index_q, const Tensor& pooled_pages, const QsaBatc
                 const SpeculativeTreeRow* tree_rows = nullptr, bool pool_blk8 = false,
                 bool hier64_16 = false);
 
-/// After qsa_select, the FP32 scores of its last group: column c of the group (c counted from
+/// With minimum scratch, the FP32 scores of the last group. With extra
+/// prompt scratch and a paired launch both groups are contiguous. Dense
+/// columns have no scores. Column c of the last pass (c counted from
 /// the group's first column) holds block b at scores[c * stride + b] for b < its block count.
 struct QsaSelectScores {
     const float* scores = nullptr;

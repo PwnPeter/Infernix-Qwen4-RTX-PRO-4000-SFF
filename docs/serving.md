@@ -3,41 +3,46 @@
 `build/apps/infernix-serve` loads one v3 `.infernix` (or `.ninfer`) artifact and exposes OpenAI- and
 Anthropic-compatible HTTP endpoints over one resident Infernix Engine.
 
-For the isolated [Wave 10 RTX profile](../VERIFY_RTX.md), use `--ngram-residency volume --ngram-cache-mib 0`
-and an explicit host prefix budget. The [SSD cache budgets and pair controls](../ARCHITECTURE.md#ablations)
+For the isolated [Wave 13 RTX profile](../VERIFY_RTX.md), use `--ngram-residency volume --ngram-cache-mib 0`
+and an explicit host prefix budget. The [SSD cache budgets and pair controls](../ARCHITECTURE.md#2-runtime-knobs)
 are set before startup. The two lanes share one KV pool. The GPU and host PLE payloads use 768 MiB
 and 832 MiB respectively. Set `INFERNIX_RTX_PLE_CENSUS=1` for first touches and solo draft
 depth, reached ranks, first rejections and the effects of I/O and rank pricing.
-At open, eight workers sample the immutable file at 4 MiB intervals. Startup stops any
-unfinished walk and joins the workers before serving. `INFERNIX_RTX_PLE_WARM=0` disables the walk.
+At open, eight workers sample the immutable file at 4 MiB intervals. Startup joins
+the finite walk before serving. `INFERNIX_RTX_PLE_WARM=0` disables the walk.
 Solo `INFERNIX_RTX_PLE_CANDIDATE` precomputes row IDs on the CPU. Only `INFERNIX_RTX_PLE_LEAD`
 with a confirmed draft may issue their reads. Both default on. The reader releases gated
 demand before inserting into Clock. `INFERNIX_RTX_PLE_DEFER_ADMIT=0` moves insertion inline.
 `INFERNIX_RTX_PLE_PACK_CLOCK=0` restores the way-major sparse layout at the same capacity.
 
-Installing the lead reader selects the 16-worker pool for the volume, including paired work.
-With `INFERNIX_RTX_PLE_LEAD_POOL=0` or without a lead reader, a slow probe or an incomplete or
-failed walk selects the pool until the volume closes. Otherwise `INFERNIX_RTX_PLE_HYBRID=1` uses
-one monitored AIO issuer for warm decode groups of 1–23 blocks (`INFERNIX_RTX_PLE_POOL_MIN`,
-default 24, 2 through 64). Larger groups, prompt scans and reads during warming use the pool and
-are never monitored. A slow monitored group (above `INFERNIX_RTX_PLE_AIO_STALL_US`, default 2000,
-plus 40 µs per block) selects the pool for a bounded cooldown (`INFERNIX_RTX_PLE_AIO_COOLDOWN_MS`,
-default 10000, at most 3600000). A spike within two windows of the previous one doubles the window,
-up to 16 times the base; an isolated spike starts again from the base. Afterwards warm groups
-return to AIO. `INFERNIX_RTX_PLE_AIO_COOLDOWN_MS=0` restores the lifetime latch. Hybrid off permits
-split AIO before selection. `SSD_pool_reason` reports a lifetime reason, `stall` during a cooldown,
-else `none`; `SSD_aio_stalls` counts every slow monitored group.
+The automatic reader uses the positional pool for startup, scans, confirmed leads,
+paired reads, competing groups and bursts of 24 or more distinct blocks. The threshold
+applies before subtracting retained blocks. The default `INFERNIX_RTX_PLE_POOL_MIN` is 24
+and its valid range is 2–24. From 65,536 committed tokens, solo reads also use the pool.
+Set `INFERNIX_RTX_PLE_LONG_POOL_FROM=0` to remove this history cutoff. An incomplete
+metadata walk keeps the volume on the pool. Setting `INFERNIX_RTX_PLE_LEAD_POOL=1`
+also forces the pool for the volume when the lead reader is installed.
+
+Other warm solo decode reads use a monitored Linux AIO group. Above
+`INFERNIX_RTX_PLE_AIO_STALL_US` (default 2,000) plus 40 µs per issued block, or on an
+I/O error, the reader enters cooldown. Errors still propagate. The first cooldown ends
+after 10 seconds or 64 eligible groups, whichever comes first. Repeated slow probes
+double both limits up to 40 seconds or 256 groups. A successful on-time probe resets
+the backoff. `INFERNIX_RTX_PLE_AIO_COOLDOWN_MS` accepts 1–3,600,000 and
+`INFERNIX_RTX_PLE_AIO_COOLDOWN_ROUNDS` accepts 0–1,000,000 with zero for time only.
+`INFERNIX_RTX_PLE_HYBRID=0` permits split issue under the same admission rules.
 Set `INFERNIX_RTX_PLE_PREAD_THREADS=0` for AIO or 8 through 16 to force
 that many positional read workers. `INFERNIX_RTX_PLE_LOOKAHEAD=0` disables the next prompt
 window hint. At lane release the Info line separates demand reads, speculative warming, early
 anchor issue and join time. It also reports scan replacements and bypasses, row hits, guarded
 and pipelined rounds, repeated depths, packed widths and omitted columns. See the
-[counter definitions](../ARCHITECTURE.md#reading-a-requests-ple-line) for shared I/O attribution.
+[counter definitions](../ARCHITECTURE.md#14-ple-io-policy--counters) for shared I/O attribution.
 
-The joint GDN rotation and control route stays off by default. Both
-`INFERNIX_RTX_GDN_CONTROL` and `INFERNIX_RTX_GDN_CONTROL_PAIR` are experimental opt-ins.
-The query preparation, shared router score and direct GDN output packing switches remain enabled
-for eligible SSD calls. See the [verification procedure](../VERIFY_RTX.md) for the open device checks.
+Joint GDN rotation and control are enabled for eligible flat verification at widths 2–16.
+The SSD profile also enables QSA prompt grouping, the compact histogram, the SM-aware
+MoE combine and fused VisionTower bias operations. See the [verification procedure](../VERIFY_RTX.md)
+for the open device checks and the [switch table](../ARCHITECTURE.md#2-runtime-knobs)
+for one-factor comparisons.
 
 ## Start the server
 
@@ -1306,7 +1311,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--device N` | CUDA device index | `0` |
 | `--ram-headroom-mib N` | physical Host RAM in MiB that pinned weights and caches leave free for the system; startup refuses a lock that would take it (Qwen3.8-Flash-Next plans every allocation against it in its RAM ledger) | `256` |
 | `--expert-ram-mib N\|auto` | Qwen3.8-Flash-Next: Host RAM in MiB for the routed experts; less than all of them need (~64.5 GiB) keeps that many in RAM and reads the rest from the artifact ([SSD expert tier](qwen3_8-flash-next.md#ssd-expert-tier)); more than is free is an error | `auto` (what the ledger leaves) |
-| `--ngram-residency auto\|ram\|volume` | For Qwen3.8-Flash-Next, `ram` reads the whole table into pinned Host RAM at startup (27.1 GiB for a GGUF import's IQ4_NL table, 48.8 GiB for the FP8 table) and never reads the volume again. `volume` normally reads rows through a 2^20-row cache. The [SSD-only RTX profile](../ARCHITECTURE.md#gpu-and-host-cache-policy) uses separately sized host and GPU tiers. `auto` takes RAM only when the RAM ledger still keeps every expert in RAM beside it ([details](qwen3_8-flash-next.md#n-gram-table-in-ram)) | `auto` |
+| `--ngram-residency auto\|ram\|volume` | For Qwen3.8-Flash-Next, `ram` reads the whole table into pinned Host RAM at startup (27.1 GiB for a GGUF import's IQ4_NL table, 48.8 GiB for the FP8 table) and never reads the volume again. `volume` normally reads rows through a 2^20-row cache. The [SSD-only RTX profile](../ARCHITECTURE.md#13-gpu-and-host-cache-policy) uses separately sized host and GPU tiers. `auto` takes RAM only when the RAM ledger still keeps every expert in RAM beside it ([details](qwen3_8-flash-next.md#n-gram-table-in-ram)) | `auto` |
 | `--expert-pin-mib N\|auto` | Qwen3.8-Flash-Next: at most N MiB of the experts' RAM page-locked for the GPU; the rest stays in RAM unpinned and the CPU serves it ([Page-locking limit](qwen3_8-flash-next.md#page-locking-limit)) | `auto` (what Windows lets the GPU page-lock) |
 | `--context-cost-presets FILE` | optional runtime context-cost preset registry | generic + compiled defaults |
 | `--max-request-mib N` | body-size limit before JSON parsing | `384` |

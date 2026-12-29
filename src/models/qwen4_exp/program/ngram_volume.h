@@ -14,13 +14,12 @@
 #include "core/read_only_file.h"
 #include "models/qwen4_exp/config.h"
 #include "models/qwen4_exp/program/ple_access.h"
-
+#include "models/qwen4_exp/program/ple_issue.h"
 #include "models/qwen4_exp/program/ple_reader.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <chrono>
 #include <exception>
 #include <optional>
 #include <cstddef>
@@ -33,140 +32,6 @@
 #include <vector>
 
 namespace infernix::models::qwen4_exp {
-
-// AIO submissions can block on filesystem metadata before they reach the
-// device. A slow probe, an incomplete metadata walk or a lead reader selects
-// the pool for the volume's lifetime. A slow monitored AIO group is a
-// transient NVMe latency spike: it selects the pool for a bounded cooldown
-// (INFERNIX_RTX_PLE_AIO_COOLDOWN_MS, default 10 s), after which warm groups
-// return to AIO. A spike within two windows of the previous one doubles the
-// window, at most kMaxBackoff times (a persistently slow drive, the Wave 9
-// 68-stall pattern, costs one probe per 160 s); an isolated spike starts
-// again from the base. Cooldown 0 restores the lifetime Stall latch. Hybrid
-// sends prompt scans and groups of at least pool_min blocks to the pool
-// without monitoring them, so bursts can never trip either decision.
-class PleIssuePolicy {
-public:
-    enum class Mode { Auto, Aio, Pread, Hybrid };
-    enum class Path { Aio, MonitoredAio, Pread };
-    enum class Reason { None, Forced, Lead, Startup, Stall };
-    struct Stats { std::uint64_t calls, blocks, stalls; Reason reason; };
-    static constexpr std::size_t kHybridPoolMin = 24;           // first pool-sized decode burst
-    static constexpr std::uint64_t kStallCooldownMs = 10000;    // per slow monitored AIO group
-    static constexpr unsigned kMaxBackoff = 4;                    // window <= 16x the base
-
-    explicit PleIssuePolicy(Mode mode = Mode::Aio, std::size_t pool_min = kHybridPoolMin,
-                            std::uint64_t stall_us = 2000, std::uint64_t cooldown_ms = kStallCooldownMs)
-        : mode_(mode), pool_min_(pool_min), stall_ns_(stall_us * 1000), cooldown_ns_(cooldown_ms * 1000000),
-          feedback_(mode == Mode::Hybrid || mode == Mode::Auto ? std::make_unique<Feedback>() : nullptr) {}
-
-    [[nodiscard]] static std::uint64_t now_ns() noexcept {
-        return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count());
-    }
-
-    // Lifetime causes. First cause wins, including late completions from
-    // other issuers. Explicit issuer controls override every selection.
-    void latch(Reason cause) noexcept {
-        if (!feedback_) { return; }
-        auto before = Reason::None;
-        feedback_->reason.compare_exchange_strong(before, cause, std::memory_order_release);
-    }
-    void observe_probe(std::size_t blocks, std::uint64_t ns) noexcept {
-        if (blocks >= 8 && ns >= 1000000 && ns / blocks >= 60000) { latch(Reason::Startup); }
-    }
-    // The lifetime cause, else Stall while a cooldown is active, else None.
-    [[nodiscard]] Reason reason() const noexcept { return effective([] { return now_ns(); }); }
-    [[nodiscard]] Reason reason_at(std::uint64_t now) const noexcept { return effective([now] { return now; }); }
-    [[nodiscard]] Path dispatch(std::size_t blocks, bool warming, bool scan = false) const noexcept {
-        return route(blocks, warming, scan, [] { return now_ns(); });
-    }
-    [[nodiscard]] Path dispatch_at(std::uint64_t now, std::size_t blocks, bool warming, bool scan = false) const noexcept {
-        return route(blocks, warming, scan, [now] { return now; });
-    }
-    void complete(Path path, std::size_t blocks, std::uint64_t ns) noexcept { complete_at(now_ns(), path, blocks, ns); }
-    void complete_at(std::uint64_t now, Path path, std::size_t blocks, std::uint64_t ns) noexcept {
-        if (!feedback_ || path != Path::MonitoredAio) { return; }
-        feedback_->calls.fetch_add(1, std::memory_order_relaxed);
-        feedback_->blocks.fetch_add(blocks, std::memory_order_relaxed);
-        if (ns <= stall_ns_ + blocks * 40000ULL) { return; }
-        feedback_->stalls.fetch_add(1, std::memory_order_relaxed);
-        if (!cooldown_ns_) {
-            latch(Reason::Stall);
-            return;
-        }
-        // Late completions extend, never shorten, the window. A healthy
-        // completion cannot end it early. Concurrent stalls race benignly on
-        // the streak: each still opens at least the base window.
-        auto last = feedback_->last_stall.load(std::memory_order_relaxed);
-        auto streak = feedback_->streak.load(std::memory_order_relaxed);
-        if (now >= last) {
-            const bool repeat = last != 0 && now - last <= 2 * (cooldown_ns_ << streak);
-            streak = repeat ? std::min(streak + 1, kMaxBackoff) : 0U;
-            feedback_->streak.store(streak, std::memory_order_relaxed);
-            while (last < now && !feedback_->last_stall.compare_exchange_weak(last, now, std::memory_order_relaxed)) {}
-        }
-        const auto until = now + (cooldown_ns_ << streak);
-        auto current = feedback_->cooldown_until.load(std::memory_order_relaxed);
-        while (current < until && !feedback_->cooldown_until.compare_exchange_weak(
-                                      current, until, std::memory_order_release, std::memory_order_relaxed)) {}
-    }
-    [[nodiscard]] Stats stats() const noexcept {
-        if (!feedback_) { return {0, 0, 0, reason()}; }
-        return {feedback_->calls.load(std::memory_order_relaxed), feedback_->blocks.load(std::memory_order_relaxed),
-                feedback_->stalls.load(std::memory_order_relaxed), reason()};
-    }
-    [[nodiscard]] std::size_t pool_min() const noexcept { return pool_min_; }
-    [[nodiscard]] std::uint64_t cooldown_ns() const noexcept { return cooldown_ns_; }
-    [[nodiscard]] static const char* pool_reason(Reason reason) noexcept {
-        switch (reason) {
-        case Reason::Forced:  return "forced";
-        case Reason::Lead:    return "lead";
-        case Reason::Startup: return "startup";
-        case Reason::Stall:   return "stall";
-        case Reason::None:    return "none";
-        }
-        return "unknown";
-    }
-    // Only the split-AIO control fans out a warm verify tail.
-    [[nodiscard]] std::size_t tail_issuers(std::size_t blocks) const noexcept {
-        if (mode_ != Mode::Auto || reason() != Reason::None || blocks < 16 || blocks >= 64) { return 1; }
-        return std::clamp<std::size_t>((blocks + 15) / 16, 2, 4);
-    }
-private:
-    struct Feedback {
-        std::atomic<Reason> reason{Reason::None};
-        std::atomic<std::uint64_t> calls{0}, blocks{0}, stalls{0};
-        std::atomic<std::uint64_t> cooldown_until{0}; // steady-clock ns; 0: never stalled
-        std::atomic<std::uint64_t> last_stall{0};     // steady-clock ns of the newest stall
-        std::atomic<unsigned> streak{0};              // window = base << streak
-    };
-    // The clock is read only after a stall, never on the steady warm path.
-    template <class Clock>
-    [[nodiscard]] Reason effective(Clock&& clock) const noexcept {
-        if (mode_ == Mode::Pread) { return Reason::Forced; }
-        if (!feedback_) { return Reason::None; }
-        const auto latched = feedback_->reason.load(std::memory_order_acquire);
-        if (latched != Reason::None) { return latched; }
-        const auto until = feedback_->cooldown_until.load(std::memory_order_acquire);
-        return until != 0 && clock() < until ? Reason::Stall : Reason::None;
-    }
-    template <class Clock>
-    [[nodiscard]] Path route(std::size_t blocks, bool warming, bool scan, Clock&& clock) const noexcept {
-        if (!blocks || mode_ == Mode::Aio) { return Path::Aio; }
-        if (warming || (mode_ == Mode::Hybrid && (scan || blocks >= pool_min_)) ||
-            effective(clock) != Reason::None) {
-            return Path::Pread;
-        }
-        // A singleton still calls io_submit. Monitor it too.
-        return Path::MonitoredAio;
-    }
-    Mode mode_;
-    std::size_t pool_min_;
-    std::uint64_t stall_ns_;
-    std::uint64_t cooldown_ns_;
-    std::unique_ptr<Feedback> feedback_;
-};
 
 class NgramVolume {
 public:
@@ -248,13 +113,15 @@ public:
             return capacity * block + 4096;
         }
         [[nodiscard]] std::size_t blocks() const noexcept { return size_; }
-        [[nodiscard]] bool pread() const noexcept { return pread_; }
         [[nodiscard]] bool reused() const noexcept { return reused_; }
+        // The worker chooses its path on entry. Only a joined group can
+        // supply a result for per-lane accounting.
+        [[nodiscard]] bool pread() const noexcept { return !work_ && pread_; }
         void discard() noexcept {
             work_.reset();
             size_ = 0;
             error_ = nullptr;
-            hinted_ = reused_ = false;
+            hinted_ = reused_ = pread_ = false;
         }
         void clear() noexcept {
             discard();
@@ -272,7 +139,7 @@ public:
     void reserve_lead(AnchorRead& lead);
     void reserve_anchors(AnchorRead& early) const;
     void start_anchors(AnchorRead& early, detail::PleReader& reader, std::span<const std::uint32_t> rows,
-                       AnchorMode mode = AnchorMode::Demand, const AnchorRead* exclude = nullptr);
+                       PleReadContext context, AnchorMode mode = AnchorMode::Demand, const AnchorRead* exclude = nullptr);
 
     // A gated caller owns the input IDs and staging bytes until admit().
     // Abandoning a failed round drops the ticket. The volume never retains
@@ -293,10 +160,11 @@ public:
     // Returns the CPU time to include in reader cost, outside the gate.
     std::uint64_t admit(Admission& ticket) noexcept;
 
+    // Use the original lane count and history before either cache filters the rows.
     // Copies each row's codes to out[i * row_bytes, (i + 1) * row_bytes).
     void read_rows(std::span<const std::uint32_t> rows, std::span<std::byte> out,
-                   PleAccess access = PleAccess::Ordinary, AnchorRead* early = nullptr, AnchorRead* lead = nullptr,
-                   Admission* after_gate = nullptr);
+                   PleAccess access = PleAccess::Ordinary, PleReadContext context = {},
+                   AnchorRead* early = nullptr, AnchorRead* lead = nullptr, Admission* after_gate = nullptr);
 
     // Resolves each row's cache slot index into out_slots[i] without copying cache hits to fallback_out.
     // Any entry set to kStagingSlotBit (true 5-way same-call set conflict) has its row bytes copied to
@@ -311,7 +179,7 @@ public:
     [[nodiscard]] bool cached(std::span<const std::uint32_t> rows) noexcept;
 
     // Times up to `reads` unbuffered reads of random blocks, in waves of up to 64.
-    // Seeds automatic issue and warns on a slow drive. It stops after
+    // Automatic readers probe on the pool, without AIO feedback. It stops after
     // `max_seconds`, touches neither the row cache nor the counters, and reads nothing for a
     // resident table.
     struct ReadProbe {
@@ -400,7 +268,7 @@ private:
     bool parallel_gather_ = false;
     std::size_t pread_threads_ = 0;
     PleIssuePolicy issue_;
-    [[nodiscard]] PleIssuePolicy::Path dispatch(std::size_t blocks, bool scan = false) noexcept;
+    [[nodiscard]] PleIssuePolicy::Batch dispatch(std::size_t blocks, bool solo_decode, std::size_t history = 0) noexcept;
     bool defer_admit_ = false;
     std::uint64_t generation_ = 0;
     void insert_misses(std::span<const std::uint32_t> rows, std::span<const std::byte> out, PleAccess access);

@@ -21,7 +21,7 @@ tests/offline/container.sh '
     "$cc" --no-default-config -std=c++20 -Wall -Wextra -Werror -I src -fsyntax-only \
         tests/models/qwen4_exp/test_pair_width.cpp tests/runtime/test_draft_length.cpp' clang
 tests/offline/container.sh "
-    export INFERNIX_BUILD_ID=$revision-opus-wave12
+    export INFERNIX_BUILD_ID=$revision-astra-wave13
     export LIBRARY_PATH=/usr/local/cuda/lib64/stubs
     g++ -std=c++20 -Wall -Wextra -Werror -I src -fsyntax-only src/core/read_only_file_posix.cpp
     nvcc --version
@@ -40,7 +40,7 @@ tests/offline/container.sh '
     linked=$(ldd /build/tests/offline/astra_profile)
     [[ $linked != *"not found"* && $linked != *"/stubs/"* ]]
     ctest --test-dir /build --no-tests=error -j3 --output-on-failure | tee /build/astra-ctest.log
-    grep -Fxq "100% tests passed, 0 tests failed out of 38" /build/astra-ctest.log
+    grep -Fxq "100% tests passed, 0 tests failed out of 41" /build/astra-ctest.log
     if grep -Eiq "skipped|not run|disabled" /build/astra-ctest.log; then exit 1; fi' host
 # Resolve the real driver DSO for dynamic linking only. There is no GPU
 # passthrough. --help exits before creating the model or the device context.
@@ -66,4 +66,4 @@ tests/offline/container.sh '
     done
     grep -q "defaults to 832 MiB on the host" /tmp/infernix-serve
     grep -q -- --kl-reference /tmp/infernix-perplexity' runtime
-echo 'PASS offline verification. 38 host tests, 0 failed, 0 skipped. Native SM120a server, scorer, SASS gates and needle audit verified.'
+echo 'PASS offline verification. 41 host tests, 0 failed, 0 skipped. Native SM120a server, scorer, SASS gates and needle audit verified.'

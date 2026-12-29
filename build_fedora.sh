@@ -7,8 +7,8 @@ source tests/offline/images.sh
 [[ $(podman info --format '{{.Host.Security.Rootless}}') == true ]]
 root=$(podman info --format '{{.Store.GraphRoot}}')
 revision=$(astra_revision)
-jobs=${BUILD_JOBS:-6}
-[[ $jobs =~ ^[1-9][0-9]*$ ]]
+jobs=${BUILD_JOBS:-4}
+[[ $jobs =~ ^[1-4]$ ]] || { echo "BUILD_JOBS must be 1..4" >&2; exit 2; }
 umask 077
 mkdir -p .local/astra build-astra
 log="$PWD/.local/astra/build-$$.log"

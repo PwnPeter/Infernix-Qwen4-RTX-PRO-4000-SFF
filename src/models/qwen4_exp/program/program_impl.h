@@ -4553,6 +4553,12 @@ private:
             line += " SSD_aio_calls=" + std::to_string(aio.calls) +
                     " SSD_aio_blocks=" + std::to_string(aio.blocks) +
                     " SSD_aio_stalls=" + std::to_string(aio.stalls) +
+                    " SSD_aio_errors=" + std::to_string(aio.errors) +
+                    " SSD_aio_busy=" + std::to_string(aio.busy) +
+                    " SSD_aio_cooled=" + std::to_string(aio.cooled) +
+                    " SSD_aio_resumes=" + std::to_string(aio.resumes) +
+                    " SSD_aio_cooldowns=" + std::to_string(aio.stalls + aio.errors) +
+                    " SSD_long_pool=" + std::to_string(aio.long_pool) +
                     " SSD_pool_reason=" + PleIssuePolicy::pool_reason(aio.reason) +
                     " SSD_admit_rows=" + std::to_string(volume.admit_rows) +
                     " SSD_admit_ms=" + std::to_string(volume.admit_ns * 1e-6) +
@@ -5156,6 +5162,10 @@ private:
         return may_overlap && !ple_directory_.misses().empty() && !volume_.cached(ple_directory_.misses());
     }
 
+    [[nodiscard]] PleReadContext ple_context(std::span<const std::uint32_t> lanes) const {
+        return {lanes.size(), lanes.size() == 1 ? lanes_[lanes[0]].history.size() : 0};
+    }
+
     void read_ple_misses(std::span<const std::uint32_t> lanes, std::span<const std::int32_t> widths = {},
                          PleAccess access = PleAccess::Decode, NgramVolume::AnchorRead* early = nullptr,
                          NgramVolume::AnchorRead* lead = nullptr, PleAdmission* admission = nullptr) {
@@ -5163,7 +5173,7 @@ private:
         const auto misses = ple_directory_.misses();
         if (!misses.empty() || (early && early->blocks()) || (lead && lead->blocks())) {
             volume_.read_rows(misses, {host_io() + io_layout_.ngram, misses.size() * ngram_table().row_bytes},
-                              access, early, lead, admission ? &admission->batch : nullptr);
+                              access, ple_context(lanes), early, lead, admission ? &admission->batch : nullptr);
         }
         std::array<std::size_t, kMaximumConcurrency> counts{};
         for (std::size_t i = 0; i < lanes.size(); ++i) {
@@ -5189,7 +5199,7 @@ private:
         if (row_ids_.empty() || volume_.cached(row_ids_)) { return; }
         const auto before = volume_.counters();
         volume_.read_rows(row_ids_, {host_io() + io_layout_.ngram, row_ids_.size() * ngram_table().row_bytes},
-                          PleAccess::Decode);
+                          PleAccess::Decode, ple_context(lanes));
         charge_ple(lanes, before, counts, false, PleAccess::Decode);
     }
 
@@ -5253,11 +5263,12 @@ private:
             const std::size_t dst_col = batch == 1 ? static_cast<std::size_t>(from[0]) : 0ULL;
             volume_.read_rows(row_ids_,
                               std::span<std::byte>(base + dst_col * col_bytes,
-                                                   static_cast<std::size_t>(total_cols) * col_bytes), PleAccess::Decode);
+                                                   static_cast<std::size_t>(total_cols) * col_bytes),
+                              PleAccess::Decode, ple_context(lanes));
         } else {
             ngram_stage_scratch_.resize(static_cast<std::size_t>(total_cols) * col_bytes);
             volume_.read_rows(row_ids_, std::span<std::byte>(ngram_stage_scratch_.data(), ngram_stage_scratch_.size()),
-                              PleAccess::Decode);
+                              PleAccess::Decode, ple_context(lanes));
             std::size_t src_col = 0;
             for (std::int32_t b = 0; b < batch; ++b) {
                 const std::int32_t f = from[b], t = to[b];
@@ -5502,7 +5513,7 @@ private:
         } else {
             volume_.read_rows(row_ids_,
                               std::span<std::byte>(host_io() + io_layout_.ngram, lanes.size() * heads * row_bytes),
-                              PleAccess::Decode);
+                              PleAccess::Decode, ple_context(lanes));
         }
         if (ssd_only_weights()) {
             std::array<std::size_t, kMaximumConcurrency> counts{};
@@ -5646,8 +5657,13 @@ private:
                                  /*decode_round=*/false, screened);
                 });
             } else {
+                // Only this branch is uncaptured. Read the staged KV positions,
+                // never multi-axis RoPE coordinates or a graph's first replay.
+                const auto* pos = reinterpret_cast<const std::int32_t*>(host_io() + io_layout_.positions);
+                const int eager_keys = batch == 1 && width > 1 && !c_.lossless
+                    ? *std::max_element(pos, pos + width) + 1 : 0;
                 forward_call(batch, width, logit_columns, nullptr, chunk, vision, gate, streamed,
-                             /*decode_round=*/false, screened);
+                             /*decode_round=*/false, screened, ForwardPart::Full, eager_keys);
             }
             if (dflash2_) { dflash2_call_context(batch, width); }
         } catch (...) {
@@ -5751,6 +5767,7 @@ private:
         prepare_forward(*step_.call, slot, 1, width, 1, nullptr, step_.chunk ? &*step_.chunk : nullptr, nullptr,
                         nullptr, /*streamed=*/false, /*decode_round=*/false, screened,
                         /*allow_mapped_cache=*/false);
+        step_.call->batch.eager_keys = begin + width;
         step_.host_slot             = static_cast<std::int32_t>(index);
         step_.call->batch.host_slots       = std::span<const std::int32_t>(&step_.host_slot, 1);
         step_.call->batch.host_table_rows  = step_.call->batch.host_slots;
@@ -6802,10 +6819,11 @@ private:
                       const execution::ForwardVerify* verify = nullptr, const execution::MtpChunk* chunk = nullptr,
                       const execution::VisionInput* vision = nullptr, const execution::NgramRowGate* gate = nullptr,
                       bool streamed = false, bool decode_round = false, bool screened_head = false,
-                      ForwardPart part = ForwardPart::Full) {
+                      ForwardPart part = ForwardPart::Full, std::int32_t eager_keys = 0) {
         PreparedCall call;
         prepare_forward(call, static_cast<std::byte*>(io_device_.p), batch, width, logit_columns, verify, chunk,
                         vision, gate, streamed, decode_round, screened_head);
+        call.batch.eager_keys = eager_keys;
         if (part == ForwardPart::Head) {
             forward_->run_range(call.batch, call.logits, 0, verify_split_layer(), /*do_embed=*/true, /*do_finish=*/false);
             return;

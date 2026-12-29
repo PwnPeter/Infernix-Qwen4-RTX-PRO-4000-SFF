@@ -1,6 +1,7 @@
 #include "ops/op_family.h"
 #include "core/device.h"
 #include "infernix/ops/rope.h"
+#include "infernix/ops/add_bias.h"
 #include "ops/op_tester.h"
 
 #include <algorithm>
@@ -507,6 +508,53 @@ int run_vision_packed_case(DeviceExecutionView execution) {
     return failures;
 }
 
+int run_biased_vision_case(DeviceExecutionView execution, int tokens, int offset) {
+    constexpr int heads = 16, plane = 72 * heads, stride = plane * 3;
+    const Geometry geometry{"biased Vision QKV", 72, 72, 2, tokens, kVisionTheta};
+    const auto input = make_bf16_input(stride * tokens + offset, 0x4011U);
+    const auto bias = make_bf16_input(stride, 0x4012U);
+    std::vector<int> positions(2 * tokens);
+    std::vector<float> q(plane * tokens), k(q.size());
+    std::vector<std::uint16_t> v(q.size());
+    for (int t = 0; t < tokens; ++t) {
+        positions[t] = t / 16;
+        positions[t + tokens] = t % 16;
+        const auto rounded = [&](int d) {
+            const double sum = double(input[offset + t * stride + d]) + double(bias[d]);
+            return f32_to_bf16(static_cast<float>(sum));
+        };
+        for (int i = 0; i < plane; ++i) {
+            q[t * plane + i] = bf16_to_f32(rounded(i));
+            k[t * plane + i] = bf16_to_f32(rounded(plane + i));
+            v[t * plane + i] = rounded(2 * plane + i);
+        }
+    }
+    const auto input_bits = to_bf16_bits(input), bias_bits = to_bf16_bits(bias);
+    GuardedDeviceBuffer packed(input.size() * 2);
+    packed.copy_from_host(input_bits.data(), packed.bytes());
+    auto dp = to_device(positions), db = to_device(bias_bits);
+    Tensor qkv(static_cast<std::uint16_t*>(packed.data()) + offset, DType::BF16, {stride, tokens});
+    ops::add_bias_vision_rope(Tensor(db.p, DType::BF16, {stride}), Tensor(dp.p, DType::I32, {tokens, 2}),
+                              qkv, execution.stream);
+    cuda_synchronize();
+    auto got = from_device<std::uint16_t>(packed.data(), input_bits.size());
+    int failures = packed.verify_guards("biased Vision QKV");
+    if (offset && got[0] != input_bits[0]) { ++failures; }
+    got.erase(got.begin(), got.begin() + offset);
+    failures += verify_rope_profile("biased Q", gather_dense(got, plane, stride, tokens),
+                                    rope_oracle(q, positions, geometry, heads), q, geometry, heads);
+    got.erase(got.begin(), got.begin() + plane);
+    failures += verify_rope_profile("biased K", gather_dense(got, plane, stride, tokens),
+                                    rope_oracle(k, positions, geometry, heads), k, geometry, heads);
+    for (int t = 0; t < tokens; ++t) {
+        if (!std::equal(v.begin() + t * plane, v.begin() + (t + 1) * plane,
+                        got.begin() + t * stride + plane)) { ++failures; }
+    }
+    failures += verify_exact("bias unchanged", from_device<std::uint16_t>(db, stride), bias_bits);
+    failures += verify_exact("positions unchanged", from_device<int>(dp, positions.size()), positions);
+    return failures;
+}
+
 int run_scaling_validation(DeviceExecutionView execution) {
     int failures = 0;
     Tensor positions(nullptr, DType::I32, {1});
@@ -620,6 +668,8 @@ INFERNIX_OP_TEST(rope) {
         run_single_case(execution, {"35b mtp k text", 256, 64, 1, 5, kTextTheta}, 2, 16384, 8);
 
     failures += run_vision_packed_case(execution);
+    failures += run_biased_vision_case(execution, 11, 1);
+    failures += run_biased_vision_case(execution, 256, 0);
 
     // DFlash proposal consumes 2..16 tokens; context append uses the single-K form.
     failures += run_pair_case(execution, {"35b dflash proposal", 128, 128, 1, 16, kTextTheta}, 32,

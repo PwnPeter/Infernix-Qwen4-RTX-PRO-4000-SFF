@@ -105,6 +105,9 @@ struct QsaBatch {
     // qsa_commit_tails); pooled keys of blocks completing in the call are still written.
     bool update_tails = true;
     std::int32_t tail_width = 0;
+    // Optional upper bound on position+1 for one eager prompt. A captured
+    // graph, verification, tree or other dynamic batch must leave this zero.
+    std::int32_t eager_keys = 0;
 
     [[nodiscard]] constexpr bool valid_shape() const noexcept {
         return batch > 0 && width > 0 && (!tail_width ||
@@ -245,6 +248,12 @@ void qsa_prepare(const QsaPrepareInputs& inputs, const QsaPrepareNorms& norms, T
                                                         std::int32_t columns,
                                                         std::int32_t max_context,
                                                         KvCacheStorage storage);
+
+/// Optional extra space to score two independent prompt groups per launch.
+/// The ordinary workspace query remains sufficient. Extra storage is only
+/// useful for full groups, with an MMA indexer and no vector-quantized window.
+[[nodiscard]] std::size_t qsa_prompt_extra_bytes(const QsaGeometry& geometry, const QsaBatch& batch,
+                                                  std::int32_t max_context);
 
 /// The call's keys and values for the vector-quantized storages (vq2, k4v2), which qsa_attention
 /// appends itself: BF16 K (normalized, after RoPE) and V [head_dim, kv_heads, width, batch].

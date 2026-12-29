@@ -511,7 +511,7 @@ infernix-serve <artifact>.infernix --ngram-volume <volume>.ngram --kv-dtype int8
 
 ## N-gram table in RAM
 
-The [SSD-only discrete package](../ARCHITECTURE.md#gpu-and-host-cache-policy) requires volume residency for generation
+The [SSD-only discrete package](../ARCHITECTURE.md#13-gpu-and-host-cache-policy) requires volume residency for generation
 and `--ngram-cache-mib 0`. It sizes the host Clock separately and can retain unmodified 128-byte E4M3FN
 rows on the GPU. The general residency rules below apply outside that mode.
 
@@ -542,11 +542,12 @@ The startup probe for a volume issues up to 256 random 4 KiB reads in batches of
 reads per second (healthy drives measured 17,000 to 80,000 here and 230,000 on a Samsung 9100 PRO;
 DRAM-less SSDs 300 to 5,700 in other users' logs) the line becomes a warning: a long prompt can spend
 minutes reading n-gram rows, and `--ngram-residency ram` (when the experts fit beside the table) or a
-faster drive fixes it. The probe leaves the residency choice in place. On the [SSD-only RTX profile](../ARCHITECTURE.md#ablations)
+faster drive fixes it. The probe leaves the residency choice in place. On the [SSD-only RTX profile](../ARCHITECTURE.md#2-runtime-knobs)
 an asynchronous pass samples one 4 KiB page every 4 MiB at open to warm file-system metadata.
-Its data is discarded and its workers drain before requests. The default generation profile uses
-parallel direct `pread` for the entire volume once the first-draft reader is installed. Other
-automatic readers also keep using the pool after cold startup pressure or a slow AIO submission.
+Its data is discarded and its workers drain before requests. The [automatic reader](serving.md#http-serving)
+uses monitored Linux AIO for small, uncontended, warm solo decode reads below 65,536 committed
+tokens. Bursts, longer contexts, pairs, leads and scans use parallel direct `pread`. A slow monitored
+submission starts a bounded cooldown. A failed submission also propagates its error.
 Gated reads release the GPU before filling the host Clock. First insertions pack sparse payload
 pages within a bounded region while preserving the original four-way replacement order.
 The next known prompt window may warm the host Clock. A committed next anchor can retain

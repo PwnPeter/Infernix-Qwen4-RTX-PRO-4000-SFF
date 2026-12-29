@@ -7,8 +7,8 @@ upstream_head=$(git ls-remote --exit-code "$UPSTREAM_REPO" HEAD | cut -f1)
 gb10_head=$(git ls-remote --exit-code "$ENGINE_REPO" HEAD | cut -f1)
 [[ $upstream_head =~ ^[a-f0-9]{40}$ && $gb10_head =~ ^[a-f0-9]{40}$ ]]
 printf '### Upstream pin check\n\n| Component | Pinned / Base | Upstream HEAD | Status |\n|---|---|---|---|\n'
-printf '| Infernix (upstream) | Wave 10 fork (`%s`) | `%s` | tracked |\n' "${ENGINE_COMMIT:0:12}" "$upstream_head"
-printf '| Infernix GB10 fork | Wave 10 fork (`%s`) | `%s` | tracked |\n' "${ENGINE_COMMIT:0:12}" "$gb10_head"
+printf '| Infernix (upstream) | SM 12.0a fork (`%s`) | `%s` | tracked |\n' "${ENGINE_COMMIT:0:12}" "$upstream_head"
+printf '| Infernix GB10 fork | SM 12.0a fork (`%s`) | `%s` | tracked |\n' "${ENGINE_COMMIT:0:12}" "$gb10_head"
 
 python3 - "$MODEL_REPO" "$MODEL_REV" "$MODEL_FILE" "$MODEL_SHA256" "$PLE_FILE" "$PLE_SHA256" \
     "$DRAFT_REPO" "$DRAFT_REV" "$DRAFT_FILE" "$DRAFT_SHA256" <<'PY'

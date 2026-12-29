@@ -37,6 +37,7 @@
 //     causal_attention_prompt_fast_merge_kernel combines the splits (int8/fast_tiled_plan.h
 //     chooses the CTA shape and split count).
 
+#include "ops/common/sm120_spills.cuh"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <math_constants.h>
@@ -54,6 +55,8 @@
 #include "ops/softmax_attention/dense/causal_cache/int8/tile_io.cuh"
 
 #include <cstdint>
+
+#include <type_traits>
 
 namespace infernix::ops::detail {
 
@@ -302,7 +305,9 @@ __global__ __launch_bounds__(
         for (int nt = 0; nt < QKNt; ++nt) {
             score[nt][0] = score[nt][1] = score[nt][2] = score[nt][3] = 0.0f;
         }
-#pragma unroll
+        constexpr int unroll = kSm120SpillRelief && Warps == 4 && Pv8 && !Split && Geometry::QHeads == 24 &&
+            std::is_same_v<Metadata, PagedKVPromptMetadata> ? 1 : Groups;
+#pragma unroll unroll
         for (int grp = 0; grp < Groups; ++grp) {
             const float qs0 = kQScaleShared
                                   ? q_scale_s[(row_base + gid) * Groups + grp]

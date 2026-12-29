@@ -7,6 +7,7 @@
 // once to the complete FP32 dot product. The public activation is never quantized.
 
 #include "core/pdl.cuh"
+#include "ops/common/sm120_spills.cuh"
 #include "ops/common/mma.cuh"
 #include "ops/common/memory.cuh"
 #include "ops/linear/fp8/fp8_a16_codec.cuh"
@@ -128,7 +129,13 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_sl
             cp_commit();
         }
     }
-#pragma unroll
+    // Keep K order and the same warp reduction. Shorten live ranges only
+    // on the wide static-K schedule whose two row tiles spill on SM120.
+    constexpr bool roll = kSm120SpillRelief && Schedule::kStaticK == 5120 && kRowTiles == 2 &&
+                          kBlockTokens == 32 && kWarps == 16;
+    constexpr int group_unroll = roll ? 1 : Schedule::kStaticK / kBlockK;
+    constexpr int step_unroll = roll ? 1 : kTileK / 16;
+#pragma unroll group_unroll
     for (int group_index = 0; group_index < kGroups; ++group_index) {
         const int stage = group_index % Schedule::kStages;
         if (group_index + Schedule::kStages - 1 < kGroups)
@@ -136,7 +143,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_sl
         else
             cp_wait<0>();
         __syncthreads();
-#pragma unroll
+#pragma unroll step_unroll
         for (int k_step = 0; k_step < kTileK / 16; ++k_step) {
             const int code_col        = k_step * 16 + lid * 2;
             const auto load_code_pair = [&](int row, int col) {

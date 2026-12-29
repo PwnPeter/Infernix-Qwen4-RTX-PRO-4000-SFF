@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/tensor.h"
+#include "infernix/ops/gelu.h"
 
 #include <cuda_runtime.h>
 
@@ -19,5 +20,20 @@ namespace infernix::ops {
  * effect.
  */
 void add_bias(const Tensor& bias, Tensor& x, cudaStream_t stream);
+
+// Same bias contract. The read-only projection y and residual x are
+// disjoint contiguous BF16 views with equal width and equal flattened row
+// count. Higher dimensions may group rows differently. For each element,
+// x <- BF16(x + BF16(y + bias)). Neither input y nor bias is overwritten.
+void add_bias_residual_add(const Tensor& bias, const Tensor& y, Tensor& x, cudaStream_t stream);
+
+// x <- BF16(GELU_mode(BF16(x + bias))). Preserve the rounding between Ops.
+void add_bias_gelu(const Tensor& bias, Tensor& x, GeluMode mode, cudaStream_t stream);
+
+// Packed Vision QKV. Add bias [3456] to each BF16 patch column,
+// rounding to BF16, then apply axial RoPE (16 heads of D72, theta 10000)
+// to Q and K. V keeps only its bias. Positions are I32 [patches, 2].
+// All three tensors are contiguous and disjoint. Only qkv changes.
+void add_bias_vision_rope(const Tensor& bias, const Tensor& positions, Tensor& qkv, cudaStream_t stream);
 
 } // namespace infernix::ops

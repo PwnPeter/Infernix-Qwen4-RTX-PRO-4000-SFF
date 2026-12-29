@@ -3,7 +3,7 @@ ASTRA_DEVEL=localhost/qwen4-ninfer-build@sha256:e67aac983f1ecd84f889f00708bc26f6
 ASTRA_RUNTIME=localhost/qwen4-ninfer-runtime@sha256:5cd22e69b9e322e14dd67b58f46e6f701a47a2544b599de3300075b8fa65510b
 # The local offline test fixture supplies LLVM 24. It does not enter the CUDA build or runtime.
 ASTRA_CLANG=localhost/mistral5-nano-astra@sha256:86d3907d8c529cab80dc1dc10f1e429a58ce4c8ea00a6d285c0c94093bf782e5
-ASTRA_TAG=localhost/infernix-qwen4-opus:wave12
+ASTRA_TAG=localhost/infernix-qwen4-astra:wave13
 # Only changes that affect the product belong in the compiled build ID.
 astra_revision() {
     local revision

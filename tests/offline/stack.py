@@ -1,4 +1,4 @@
-"""Check both RTX products against the project limits and measured Wave 9 ceilings."""
+"""Check both RTX products against the project limits and measured Gemini Wave 12 ceilings."""
 
 import json
 import sys
@@ -8,9 +8,9 @@ from check_cuda_stack import DEFAULT_ALLOWLIST, check, parse_resource_usage
 
 
 def main(directory: Path) -> int:
-    # Both W9 binaries had the same nonzero maxima. Missing names have a
+    # Both Gemini W12 binaries had the same nonzero maxima. Missing names have a
     # zero ceiling, including names with unused slack in the project list.
-    baseline = json.loads(Path(__file__).with_name("sm120a_stack_wave9.json").read_text())
+    baseline = json.loads(Path(__file__).with_name("sm120a_stack_wave12.json").read_text())
     allowed = json.loads(DEFAULT_ALLOWLIST.read_text())
     failed = False
     for product in ("infernix-serve", "infernix-perplexity"):
@@ -24,8 +24,8 @@ def main(directory: Path) -> int:
         regressions = check(kernels, baseline)
         over = check(kernels, allowed)
         print(f"{product}: {len(kernels)} symbols, {len(over)} over project limits, "
-              f"{len(regressions)} new or increased STACK/LOCAL vs Wave 9")
-        if regressions or len(over) > 37:
+              f"{len(regressions)} new or increased STACK/LOCAL vs Gemini Wave 12")
+        if regressions or len(over) > 13:
             failed = True
             for error in regressions or over:
                 print(error, file=sys.stderr)

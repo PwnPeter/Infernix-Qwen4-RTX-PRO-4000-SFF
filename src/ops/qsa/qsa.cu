@@ -2248,6 +2248,9 @@ void qsa_attention(const Tensor& q, const Tensor& index_q, const QsaKVLayer& lay
     std::size_t need = 0;
     Workspace ws     = carve(workspace, geometry, columns, max_context, staged, need);
     require(workspace != nullptr && workspace_bytes >= need, "workspace is too small");
+    // With no split partials or window staging, selection is the last
+    // region. A caller may lend it the unused tail of the arena.
+    if (!ws.partial && !staged) { ws.select_bytes += workspace_bytes - need; }
     // The vector-quantized append: paged codes, and the window slots of a narrow call or the staged
     // rows of a wide one (committed after attention).
     PagedKVBatchLayerView cache{.k_pages       = layer.kv.k_pages,

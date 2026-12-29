@@ -335,6 +335,7 @@ execution::ForwardBatch ProgramImpl::walk_batch(std::size_t c) {
     std::byte* slot      = walk_area() + walk_.residual_bytes + c * walk_.io_stride;
     const std::int32_t w = walk_.widths[c];
     execution::ForwardBatch fb = io_batch(slot, 1, w, 1);
+    fb.eager_keys      = walk_.begins[c] + w;
     fb.host_slots      = std::span<const std::int32_t>(&walk_.host_slot, 1);
     fb.host_table_rows = fb.host_slots;
     fb.mtp_chunk       = walk_.mtp[c] ? &*walk_.mtp[c] : nullptr;

@@ -18,6 +18,7 @@
 // weights, the column's activations and the schedule's K slices only. Any two schedules with the same K slices
 // give the same bits, at every width (the route is column-invariant for a fixed slice count).
 
+#include "ops/common/sm120_spills.cuh"
 #include "core/tensor.h"
 #include "core/weight.h"
 #include "ops/common/dynamic_shared.cuh"
@@ -151,7 +152,8 @@ __global__ void __launch_bounds__(S::kThreads, S::kMinBlocks)
     const auto compute = [&](const P12Chunks (&chunks)[RG][2], int slot, int step) {
         const unsigned char* tile = shared + slot * S::kStageBytes;
         const int chunk0          = (step * S::kStepK + slice * 128) / 8 + 4 * t;
-#pragma unroll
+        constexpr int unroll = kSm120SpillRelief && std::is_same_v<S, P12StreamSchedule<1, 64, 8, 1, 2, 3>> ? 1 : 4;
+#pragma unroll unroll
         for (int j = 0; j < 4; ++j) {
             uint4 w[RG][2];
 #pragma unroll

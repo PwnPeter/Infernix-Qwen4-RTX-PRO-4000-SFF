@@ -1,9 +1,12 @@
 #pragma once
+#include "ops/common/sm120_spills.cuh"
 #include "ops/softmax_attention/dense/causal_cache/int8/tile_io.cuh"
 
 #include "ops/softmax_attention/dense/causal_cache/int8/schedule.cuh"
 #include "ops/softmax_attention/common/causal_epilogue.cuh"
 #include "ops/softmax_attention/common/causal_softmax.cuh"
+
+#include <type_traits>
 
 namespace infernix::ops::detail {
 
@@ -173,7 +176,8 @@ __global__ __maxnreg__(Schedule::kMaxRegisters) void int8_kv_tiled_mma_kernel(
                 score[nt][0] = score[nt][1] = score[nt][2] = score[nt][3] = 0.0f;
             }
 
-#pragma unroll
+            constexpr int unroll = kSm120SpillRelief && std::is_same_v<Metadata, PagedKVBatchMetadata<true>> ? 1 : Groups;
+#pragma unroll unroll
             for (int grp = 0; grp < Groups; ++grp) {
                 const int scale_row0 = row_base + gid;
                 const int scale_row1 = scale_row0 + 8;

@@ -92,8 +92,13 @@ void grouped(const CausalAttentionOperands& p, const VqKvCacheView& cache,
     if (!TreeCapable && cache.tree_masks)
         throw std::invalid_argument("VQ grouped attention: this route has no tree");
     const auto launch = [&]<bool Tree>() {
+        // The 128-query-row tile keeps 64 PV accumulators per lane. Its
+        // single-row specialization spills on SM120a. Share the spill-free
+        // z-indexed body: grid.z == 1 makes every batch offset zero. The
+        // merge below still specializes on the actual batch cardinality.
+        constexpr bool use_z = MultiBatch || (Parallel && Tokens * G::GroupSize == 128);
         constexpr auto kernel =
-            vq_kv_grouped_kernel<G, Tokens, MultiBatch, Masked, Codec,
+            vq_kv_grouped_kernel<G, Tokens, use_z, Masked, Codec,
                                  kVqGroupedKeyRows<G, Tokens, Codec>, Parallel, Tree>;
         static const auto status = cudaFuncSetAttribute(
             kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Shape::kArenaBytes);

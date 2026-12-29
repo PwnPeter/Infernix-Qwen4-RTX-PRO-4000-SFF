@@ -752,7 +752,8 @@ Tensor Forward::mixer(std::uint32_t layer, const ForwardBatch& batch, const Tens
                              .tail_width       = batch.verify ? batch.verify->tail_width : 0,
                              .tree_rows        = (batch.verify != nullptr && batch.verify->tree_rows.data != nullptr)
                                                      ? &batch.verify->tree_rows
-                                                     : nullptr};
+                                                     : nullptr,
+                             .eager_keys       = batch.eager_keys};
     return attention(std::get<AttentionParameters>(block.mixer), xa, call);
 }
 
@@ -1455,7 +1456,8 @@ Tensor Forward::attention(const AttentionParameters& p, const Tensor& x, const A
                                   .batch            = call.batch,
                                   .width            = call.width,
                                   .update_tails     = call.update_tails,
-                                  .tail_width       = call.tail_width};
+                                  .tail_width       = call.tail_width,
+                                  .eager_keys       = call.eager_keys};
     // qsa-prepare-fused: every call (decode, verification, prefill and MTP chunks alike, so a position's
     // stored K and pooled keys do not depend on which route wrote them, as Replay and prefix-cache
     // equivalence require) normalizes and rotates Q, K, the index query and the pooled keys and appends
@@ -1530,13 +1532,22 @@ Tensor Forward::attention(const AttentionParameters& p, const Tensor& x, const A
     }
 
     Tensor out = work_.alloc(DType::BF16, {D, dim(a.heads), T});
-    const std::size_t scratch = ops::qsa_attention_workspace_bytes(geometry, T, max_context_, layer.kv.storage);
-    const DeviceSpan span     = work_.alloc_bytes(scratch);
-    const bool encode_gate    = producer_encodes(p.output, QW, T, dense_routes(), scan_ != nullptr && eager_chunk_);
-    ops::qsa_attention(qn, iq, layer, qsa_batch, geometry,
-                       static_cast<float>(1.0 / std::sqrt(static_cast<double>(D))), max_context_, span.data,
-                       span.bytes, out, s, vq ? &append : nullptr, encode_gate ? nullptr : &gate, qsa_fast,
-                       call.tree_rows, fast_.qsa_blk8_pool || fast_.qsa_hier64_16, fast_.qsa_hier64_16);
+    const bool encode_gate = producer_encodes(p.output, QW, T, dense_routes(), scan_ != nullptr && eager_chunk_);
+    {
+        // Borrow unused arena capacity only through attention. The following
+        // output projection can reuse it, including in the captured graph.
+        auto scope = work_.scope();
+        auto scratch = ops::qsa_attention_workspace_bytes(geometry, T, max_context_, layer.kv.storage);
+        if (qsa_fast && T >= 256 && !vq && !call.tree_rows && !fast_.qsa_blk8_pool && !fast_.qsa_hier64_16) {
+            const auto extra = ops::qsa_prompt_extra_bytes(geometry, qsa_batch, max_context_);
+            if (work_.capacity() - work_.used() >= scratch + extra + 255) { scratch += extra; }
+        }
+        const DeviceSpan span = work_.alloc_bytes(scratch);
+        ops::qsa_attention(qn, iq, layer, qsa_batch, geometry,
+                           static_cast<float>(1.0 / std::sqrt(static_cast<double>(D))), max_context_, span.data,
+                           span.bytes, out, s, vq ? &append : nullptr, encode_gate ? nullptr : &gate, qsa_fast,
+                           call.tree_rows, fast_.qsa_blk8_pool || fast_.qsa_hier64_16, fast_.qsa_hier64_16);
+    }
     Tensor gated = out.view({QW, T});
     Tensor y     = work_.alloc(DType::BF16, {H, T});
     if (encode_gate) {

@@ -3,7 +3,10 @@
 #include "ops/softmax_attention/dense/causal_cache/bf16/tile_io.cuh"
 #include "ops/softmax_attention/dense/causal_cache/bf16/softmax.cuh"
 #include "ops/softmax_attention/dense/causal_cache/bf16/epilogue.cuh"
+#include "ops/common/sm120_spills.cuh"
+
 #include <math_constants.h>
+#include <type_traits>
 
 namespace infernix::ops::detail {
 
@@ -171,39 +174,61 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
             score[nt][0] = score[nt][1] = score[nt][2] = score[nt][3] = 0.0f;
         }
         // Swizzled ldmatrix addresses via precomputed per-lane bases + immediates.
-        unsigned af[2][4];
-        unsigned bf[2][QKNt][2];
-        {
-            ldmatrix_x4(af[0][0], af[0][1], af[0][2], af[0][3],
-                        causal_swizzle_address(q_lane_base, 0u, q_as, q_r));
+        // A single Q fragment and one pair of K fragments suffice on the
+        // spilling masked path. Keep the same ascending contraction order.
+        if constexpr (kSm120SpillRelief && !Split && std::is_same_v<Metadata, PagedKVBatchMetadata<true>>) {
+#pragma unroll 1
+            for (int k = 0; k < QKKs; ++k) {
+                const unsigned ck = static_cast<unsigned>(k << 5);
+                unsigned af0, af1, af2, af3;
+                ldmatrix_x4(af0, af1, af2, af3, causal_swizzle_address(q_lane_base, ck, q_as, q_r));
 #pragma unroll
-            for (int nt2 = 0; nt2 < QKNt; nt2 += 2) {
-                ldmatrix_x4(
-                    bf[0][nt2][0], bf[0][nt2][1], bf[0][nt2 + 1][0], bf[0][nt2 + 1][1],
-                    causal_swizzle_address(k_lane_base + static_cast<unsigned>(nt2 * (8 * D * 2)),
-                                           0u, k_as, k_r));
+                for (int nt2 = 0; nt2 < QKNt; nt2 += 2) {
+                    unsigned b0, b1, b2, b3;
+                    ldmatrix_x4(b0, b1, b2, b3,
+                                causal_swizzle_address(
+                                    k_lane_base + static_cast<unsigned>(nt2 * (8 * D * 2)), ck, k_as, k_r));
+                    mma_bf16(score[nt2][0], score[nt2][1], score[nt2][2], score[nt2][3], af0, af1, af2,
+                             af3, b0, b1);
+                    mma_bf16(score[nt2 + 1][0], score[nt2 + 1][1], score[nt2 + 1][2], score[nt2 + 1][3],
+                             af0, af1, af2, af3, b2, b3);
+                }
             }
-        }
-#pragma unroll
-        for (int k = 0; k < QKKs; ++k) {
-            const int cur = k & 1;
-            const int nxt = cur ^ 1;
-            if (k + 1 < QKKs) {
-                const unsigned ck = static_cast<unsigned>((k + 1) << 5);
-                ldmatrix_x4(af[nxt][0], af[nxt][1], af[nxt][2], af[nxt][3],
-                            causal_swizzle_address(q_lane_base, ck, q_as, q_r));
+        } else {
+            unsigned af[2][4];
+            unsigned bf[2][QKNt][2];
+            {
+                ldmatrix_x4(af[0][0], af[0][1], af[0][2], af[0][3],
+                            causal_swizzle_address(q_lane_base, 0u, q_as, q_r));
 #pragma unroll
                 for (int nt2 = 0; nt2 < QKNt; nt2 += 2) {
                     ldmatrix_x4(
-                        bf[nxt][nt2][0], bf[nxt][nt2][1], bf[nxt][nt2 + 1][0], bf[nxt][nt2 + 1][1],
-                        causal_swizzle_address(
-                            k_lane_base + static_cast<unsigned>(nt2 * (8 * D * 2)), ck, k_as, k_r));
+                        bf[0][nt2][0], bf[0][nt2][1], bf[0][nt2 + 1][0], bf[0][nt2 + 1][1],
+                        causal_swizzle_address(k_lane_base + static_cast<unsigned>(nt2 * (8 * D * 2)),
+                                               0u, k_as, k_r));
                 }
             }
 #pragma unroll
-            for (int nt = 0; nt < QKNt; ++nt) {
-                mma_bf16(score[nt][0], score[nt][1], score[nt][2], score[nt][3], af[cur][0],
-                         af[cur][1], af[cur][2], af[cur][3], bf[cur][nt][0], bf[cur][nt][1]);
+            for (int k = 0; k < QKKs; ++k) {
+                const int cur = k & 1;
+                const int nxt = cur ^ 1;
+                if (k + 1 < QKKs) {
+                    const unsigned ck = static_cast<unsigned>((k + 1) << 5);
+                    ldmatrix_x4(af[nxt][0], af[nxt][1], af[nxt][2], af[nxt][3],
+                                causal_swizzle_address(q_lane_base, ck, q_as, q_r));
+#pragma unroll
+                    for (int nt2 = 0; nt2 < QKNt; nt2 += 2) {
+                        ldmatrix_x4(
+                            bf[nxt][nt2][0], bf[nxt][nt2][1], bf[nxt][nt2 + 1][0], bf[nxt][nt2 + 1][1],
+                            causal_swizzle_address(
+                                k_lane_base + static_cast<unsigned>(nt2 * (8 * D * 2)), ck, k_as, k_r));
+                    }
+                }
+#pragma unroll
+                for (int nt = 0; nt < QKNt; ++nt) {
+                    mma_bf16(score[nt][0], score[nt][1], score[nt][2], score[nt][3], af[cur][0],
+                             af[cur][1], af[cur][2], af[cur][3], bf[cur][nt][0], bf[cur][nt][1]);
+                }
             }
         }
 

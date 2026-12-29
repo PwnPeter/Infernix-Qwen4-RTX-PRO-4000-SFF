@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/pdl.cuh"
+#include "ops/common/sm120_spills.cuh"
 #include "ops/common/warp.cuh"
 #include "ops/linear/common/epilogue.cuh"
 #include "ops/linear/q5/q5_schedule.cuh"
@@ -40,7 +41,12 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q5_a16_dir
     const int iterations    = (logical_k + BK - 1) / BK;
     const auto group0       = std::int64_t(R == 1 || row < rows ? row : 0) * (padded_k / 64);
     float acc[T]            = {};
-    constexpr int kUnroll   = Schedule::kStaticK ? (Schedule::kStaticK + BK - 1) / BK : 1;
+    // The full, exact-width static loops for the large residual and split
+    // projections spill on SM120. Keep other shapes' instruction schedules.
+    constexpr bool roll = kSm120SpillRelief && FullK && FullTokens && Schedule::kExactTokens &&
+        ((Schedule::kStaticK == 17408 && T == 4 && W == 2) ||
+         (Schedule::kStaticK == 5120 && W == 4 && (T == 5 || T == 6 || T == 7 || T == 9)));
+    constexpr int kUnroll = !roll && Schedule::kStaticK ? (Schedule::kStaticK + BK - 1) / BK : 1;
 #pragma unroll kUnroll
     for (int iteration = 0; iteration < iterations; ++iteration) {
 #pragma unroll

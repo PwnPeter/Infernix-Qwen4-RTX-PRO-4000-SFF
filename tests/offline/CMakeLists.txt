@@ -35,6 +35,12 @@ infernix_add_test(gemini_wave11_host SOURCES test_wave11_host.cpp LIBRARIES infe
 set_tests_properties(gemini_wave11_host PROPERTIES ENVIRONMENT "INFERNIX_SSD_ONLY_WEIGHTS=1")
 infernix_add_test(opus_wave12_host SOURCES test_wave12_host.cpp LIBRARIES infernix_core)
 set_tests_properties(opus_wave12_host PROPERTIES ENVIRONMENT "INFERNIX_SSD_ONLY_WEIGHTS=1")
+infernix_add_test(astra_qsa_map_host SOURCES test_qsa_map_host.cpp LIBRARIES infernix_core)
+set_tests_properties(astra_qsa_map_host PROPERTIES ENVIRONMENT "INFERNIX_SSD_ONLY_WEIGHTS=1")
+add_test(NAME astra_qsa_general_host COMMAND astra_qsa_map_host --general)
+set_tests_properties(astra_qsa_general_host PROPERTIES ENVIRONMENT "INFERNIX_SSD_ONLY_WEIGHTS=0")
+infernix_add_test(astra_vision_fusion_host SOURCES test_vision_fusion_host.cpp
+    ../../src/ops/wrapper/add_bias.cpp LIBRARIES infernix_core)
 add_executable(astra_profile test_profile.cpp)
 infernix_test_includes(astra_profile)
 target_link_libraries(astra_profile PRIVATE infernix_serve infernix_engine infernix_model_runtime infernix_core infernix::json)
@@ -51,9 +57,11 @@ set_tests_properties(${host_checks} PROPERTIES LABELS "host" TIMEOUT 180)
 add_executable(astra_ple ../ops/op_family.cpp ../ops/test_ple.cpp ../ops/test_candidate_selector.cpp
     ../ops/test_gated_delta_net.cpp ../ops/test_gated_delta_net_replay_record_conv.cpp ../ops/test_offloaded_moe_layer.cu
     ../ops/linear/linear_test_common.cpp ../ops/linear/test_resident_moe.cpp
+    ../ops/linear_pair/linear_pair_test_common.cpp ../ops/linear_pair/test_q8_a16.cpp
     ../ops/linear_swiglu/linear_swiglu_test_common.cpp ../ops/linear_swiglu/test_q8_a16.cpp
     ../ops/test_speculative_round.cpp test_gdn_pair.cpp test_tap_norm.cpp
-    ../ops/test_context_kv_materialize.cpp ../ops/ring_footprint.cu ../ops/test_qsa.cpp test_packed_device.cpp)
+    ../ops/test_context_kv_materialize.cpp ../ops/ring_footprint.cu ../ops/test_qsa.cpp test_qsa_map.cpp
+    ../ops/test_vq_attention.cu ../ops/test_add_bias.cpp ../ops/test_rope.cpp test_packed_device.cpp)
 infernix_test_includes(astra_ple)
 target_link_libraries(astra_ple PRIVATE infernix_ops)
 infernix_op_oracle_options(astra_ple)

@@ -49,4 +49,43 @@ void add_bias_launch(const Tensor& bias, Tensor& x, cudaStream_t stream) {
     CUDA_CHECK(cudaGetLastError());
 }
 
+template <BiasFinish Finish>
+void launch_finish(const Tensor& bias, const Tensor& y, Tensor& x, cudaStream_t stream) {
+    constexpr std::int64_t block = 256;
+    const auto n = x.numel();
+    const auto addresses = reinterpret_cast<std::uintptr_t>(bias.data) |
+                           reinterpret_cast<std::uintptr_t>(y.data) | reinterpret_cast<std::uintptr_t>(x.data);
+    if (x.ne[0] % 8 == 0 && !(addresses & (alignof(Bf16x8Pack) - 1)) &&
+        n / 8 <= std::numeric_limits<std::uint32_t>::max()) {
+        bias_finish_vec8<Finish><<<static_cast<unsigned>(div_up(n / 8, block)), block, 0, stream>>>(
+            static_cast<const Bf16x8Pack*>(bias.data), static_cast<const Bf16x8Pack*>(y.data),
+            static_cast<Bf16x8Pack*>(x.data), x.ne[0] / 8, static_cast<std::uint32_t>(n / 8));
+    } else {
+        const auto grid = std::min<std::int64_t>(div_up(n, block), std::numeric_limits<int>::max());
+        bias_finish_scalar<Finish><<<static_cast<unsigned>(grid), block, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(bias.data), static_cast<const __nv_bfloat16*>(y.data),
+            static_cast<__nv_bfloat16*>(x.data), x.ne[0], n);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void add_bias_residual_add_launch(const Tensor& bias, const Tensor& y, Tensor& x, cudaStream_t stream) {
+    launch_finish<BiasFinish::Residual>(bias, y, x, stream);
+}
+
+void add_bias_gelu_launch(const Tensor& bias, Tensor& x, GeluMode mode, cudaStream_t stream) {
+    if (mode == GeluMode::Tanh) { launch_finish<BiasFinish::Tanh>(bias, x, x, stream); }
+    else { launch_finish<BiasFinish::Exact>(bias, x, x, stream); }
+}
+
+void add_bias_vision_rope_launch(const Tensor& bias, const Tensor& positions, Tensor& qkv, cudaStream_t stream) {
+    const auto addresses = reinterpret_cast<std::uintptr_t>(bias.data) | reinterpret_cast<std::uintptr_t>(qkv.data);
+    const auto kernel = (addresses & (alignof(RopeBf16x4) - 1)) == 0
+                            ? bias_vision_rope_kernel<true> : bias_vision_rope_kernel<false>;
+    kernel<<<positions.ne[0], VisionQkv::threads, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(bias.data), static_cast<const std::int32_t*>(positions.data),
+        static_cast<__nv_bfloat16*>(qkv.data), positions.ne[0]);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 } // namespace infernix::ops::detail

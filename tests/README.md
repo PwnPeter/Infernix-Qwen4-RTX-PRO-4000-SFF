@@ -8,28 +8,31 @@ ownership contracts are defined in [Engine architecture](../docs/maintainer/engi
 ## SSD-only RTX package
 
 `./tests/run_offline.sh` uses the separate `build-astra/` tree and the [pinned image inputs](offline/images.sh).
-It requires all 36 host cases, including real multi-buffer Linux AIO, a split vision artifact, both PLE
+It requires all 41 host cases, including real multi-buffer Linux AIO, a split vision artifact, both PLE
 directories, full-size scan resistance, optional first-touch accounting, guarded per-lane pricing, single-use depth
 forecasts, rank calibration and census, an asynchronous eight-way metadata walk, 8- and 16-way
 direct reads with simultaneous anchor, first draft and selected work, adaptive issue, exact hashed
-prompt lookahead, CPU candidate matching with all workers held, deferred admission, permanent
-pool selection under pressure, 130 rounds of overlapping issue, packed and partial Clock slabs,
+prompt lookahead, CPU candidate matching with all workers held, deferred admission, capped retry backoff,
+short/long/short reader transitions, overlapping issue, packed and partial Clock slabs,
 abort and error recovery, and the serving profile. Paired 75K histories, paged KV addresses, GDN
 state views and simulated BF16 controls at every width from 1 to 16 run on the CPU. The runner also
-checks both linked products for activation loads preceding either GDN branch's dependency wait.
+checks multi-rank vision dispatch through the production wrapper, coverage of every packed QKV element,
+SM-aware combine cutoffs, QSA histogram ordering and prompt group coverage. Both linked products
+must place GDN activation loads after the dependency wait.
 The fresh-process Clock fixture compares peak RSS with identical logical capacity, input bytes and
 physical read counts. It requires a saving of at least 64 MiB on its sparse working set.
 Host Python 3.11 reads only saved `cuobjdump` reports for the [stack comparison](offline/stack.py).
-The [Wave 9 reference](offline/sm120a_stack_wave9.json) contains all 148 nonzero normalized maxima
+The [Gemini Wave 12 reference](offline/sm120a_stack_wave12.json) contains all 126 nonzero normalized maxima
 from both released binaries. Missing symbols have zero allowance. Each product must also stay within
-40 exceptions to the unchanged project allowance. The packed pair control test exchanges the
+13 exceptions to the unchanged project allowance. The packed pair control test exchanges the
 full selector law at pitches 1–7 on the CPU. Actual stream ordering requires the live check.
 It rejects skipped, disabled and unrun tests. The normal CUDA and checkpoint suite retains its own registration.
 The GPU oracles for selector confidence,
 immutable sparse laws at the original pitch in either lane order, packed verification graph replay,
 masked embedding and cached Q/K rotations, joint GDN prefill with partial chunks, GDN recording,
 RHT16 and BF16 controls with poisoned graph replay at 2–16 columns, post-MoE draft means and inverse RMS, fused GDN and
-shared-expert NVFP4 packing, PLE, QSA including prepared split queries, context KV, Q8 SwiGLU
+shared-expert NVFP4 packing, PLE, QSA including changing graph positions and large tied bins,
+fused bias, axial RoPE, VQ attention, context KV, Q8 pair projections, Q8 SwiGLU
 and resident MoE shared scores, routing and scatter packing, the arena probe and the vision uploader are built for
 the [live checks](../VERIFY_RTX.md) and do not count as offline passes.
 

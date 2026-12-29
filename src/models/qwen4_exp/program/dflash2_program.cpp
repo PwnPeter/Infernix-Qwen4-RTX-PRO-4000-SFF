@@ -227,7 +227,7 @@ void ProgramImpl::post_next_anchors(std::span<const std::uint32_t> active) {
         cuts[b + 1] = end;
     }
     volume_.start_anchors(anchors_, *anchor_reader_, {row_ids_.data(), cuts[active.size()]},
-                          NgramVolume::AnchorMode::Ahead);
+                          ple_context(active), NgramVolume::AnchorMode::Ahead);
     for (std::size_t b = 0; b < active.size(); ++b) {
         lanes_[active[b]].ngram.ahead_issued += anchors_.consumed(cuts[b], cuts[b + 1] - cuts[b]);
     }
@@ -269,14 +269,15 @@ PendingBatch ProgramImpl::chained_verify(std::span<const SequenceHandle> sequenc
         std::array<std::uint32_t, 16> ids;
         const auto n = lane.candidate.confirm(hash_, ple_directory_, lane.history, dflash_drafts_[0][0],
                                               c_.eos_token_id, ids, lane.ngram);
-        volume_.start_anchors(*lead, *lead_reader_, {ids.data(), n}, NgramVolume::AnchorMode::Lead, &early);
+        volume_.start_anchors(*lead, *lead_reader_, {ids.data(), n}, ple_context(active),
+                              NgramVolume::AnchorMode::Lead, &early);
     };
     PleReader::Round reads(ple_reader_); // drains before early on every exception
     const auto start_anchors = [&](std::span<const std::uint32_t> order) {
         prepare_decode_ngram_rows(order, positions);
         const auto end = std::remove_if(row_ids_.begin(), row_ids_.end(),
                                         [&](auto id) { return ple_directory_.contains(id); });
-        volume_.start_anchors(early, *anchor_reader_, {row_ids_.begin(), end});
+        volume_.start_anchors(early, *anchor_reader_, {row_ids_.begin(), end}, ple_context(order));
     };
     if (guarded) {
         launch_proposal(active);

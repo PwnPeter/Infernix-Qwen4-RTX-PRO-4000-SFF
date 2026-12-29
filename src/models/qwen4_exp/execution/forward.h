@@ -255,6 +255,7 @@ struct ForwardBatch {
     // its own keys); for generation, a bound on every column's position + 1, and the call runs the cache
     // form: K/V, pooled keys and tails, PLE history and GDN state through the lanes' slots and rows.
     std::int32_t lossless_keys = 0;
+    std::int32_t eager_keys = 0; // host-known upper bound for a single uncaptured prompt
 };
 
 // One call of the MTP drafter (design §11.2). Cell c of a sequence pairs a residual at position c
@@ -454,6 +455,7 @@ private:
         std::int32_t batch = 0, width = 0;
         std::int32_t tail_width = 0;
         const Tensor* tree_rows = nullptr;
+        std::int32_t eager_keys = 0;
     };
     Tensor attention(const AttentionParameters& p, const Tensor& x, const AttentionCall& call);
     // `route_columns` >= 0: a layer walk's grouped call, whose route log keeps its last that many

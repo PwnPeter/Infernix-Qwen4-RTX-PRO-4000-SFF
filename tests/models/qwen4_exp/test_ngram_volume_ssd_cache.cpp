@@ -169,9 +169,9 @@ bool rows_match(const std::vector<std::uint32_t>& rows, const std::vector<std::b
 }
 
 std::vector<std::byte> read(q4::NgramVolume& volume, const std::vector<std::uint32_t>& rows,
-                            q4::PleAccess access = q4::PleAccess::Ordinary) {
+                            q4::PleAccess access = q4::PleAccess::Ordinary, std::size_t lanes = 1) {
     std::vector<std::byte> out(rows.size() * volume.table().row_bytes);
-    volume.read_rows(rows, out, access);
+    volume.read_rows(rows, out, access, {lanes});
     return out;
 }
 
@@ -314,10 +314,10 @@ void test_overlapping_anchors(const std::filesystem::path& path, const q4::Ngram
             rows.insert(rows.end(), anchors.rbegin(), anchors.rend());
             q4::NgramVolume::AnchorRead early;
             const auto before = volume.counters();
-            volume.start_anchors(early, reader, anchors);
+            volume.start_anchors(early, reader, anchors, {2});
             check(early.blocks() == distinct_blocks(anchors), "anchor block deduplication");
             std::vector<std::byte> out(rows.size() * kRowBytes);
-            volume.read_rows(rows, out, q4::PleAccess::Decode, &early);
+            volume.read_rows(rows, out, q4::PleAccess::Decode, {2}, &early);
             const auto after = volume.counters();
             check(rows_match(rows, out), "overlap reordered or corrupted selected rows");
             check(after.reads - before.reads == distinct_blocks(rows) &&
@@ -327,17 +327,17 @@ void test_overlapping_anchors(const std::filesystem::path& path, const q4::Ngram
             check(early.consumed(0, 2) == 1 && early.consumed(2, rows.size() - 2) == early.blocks() - 1,
                   "shared early block was not charged to first physical consumer");
             if (cached) {
-                volume.start_anchors(early, reader, anchors);
+                volume.start_anchors(early, reader, anchors, {2});
                 check(early.blocks() == 0, "host hits caused a new anchor read");
-                volume.read_rows(rows, out, q4::PleAccess::Decode, &early);
+                volume.read_rows(rows, out, q4::PleAccess::Decode, {2}, &early);
                 check(rows_match(rows, out) && volume.counters().reads == after.reads, "overlap lost Clock fills");
             }
         }
         const std::vector<std::uint32_t> cold{77, 78, 79};
         {
             q4::NgramVolume::AnchorRead aborted;
-            volume.start_anchors(aborted, reader, cold);
-            check(throws<std::logic_error>([&] { volume.start_anchors(aborted, reader, cold); }),
+            volume.start_anchors(aborted, reader, cold, {2});
+            check(throws<std::logic_error>([&] { volume.start_anchors(aborted, reader, cold, {2}); }),
                   "second submission reused an occupied ring");
         }
         check(!volume.cached(cold) && rows_match(cold, read(volume, cold)), "aborted read published stale cache state");
@@ -353,10 +353,10 @@ void test_cross_round(const std::filesystem::path& path, const q4::NgramTableCon
         q4::detail::PleReader reader;
         q4::NgramVolume::AnchorRead pending;
         const std::vector<std::uint32_t> next{1, 1, 33, 2, 65};
-        check(throws<std::logic_error>([&] { volume.start_anchors(pending, reader, next, Mode::Ahead); }),
+        check(throws<std::logic_error>([&] { volume.start_anchors(pending, reader, next, {2}, Mode::Ahead); }),
               "hint borrowed a shared ring");
         volume.reserve_anchors(pending);
-        volume.start_anchors(pending, reader, next, Mode::Ahead);
+        volume.start_anchors(pending, reader, next, {2}, Mode::Ahead);
         check(pending.blocks() == 3 && pending.consumed(0, 3) == 2 && pending.consumed(3, 2) == 1,
               "hint submission attribution");
         const std::vector<std::uint32_t> other{4000, 4001, 8000};
@@ -364,52 +364,58 @@ void test_cross_round(const std::filesystem::path& path, const q4::NgramTableCon
               "interleaved scan saw a hint or corrupted its ring");
         std::vector<std::uint32_t> rows{66, 34, 3};
         std::vector<std::byte> out(rows.size() * kRowBytes);
-        check(throws<std::logic_error>([&] { volume.read_rows(rows, out, q4::PleAccess::Decode, &pending); }),
+        check(throws<std::logic_error>([&] { volume.read_rows(rows, out, q4::PleAccess::Decode, {2}, &pending); }),
               "unvalidated hint bypassed recheck");
         const auto before = volume.counters();
-        volume.start_anchors(pending, reader, rows);
+        volume.start_anchors(pending, reader, rows, {2});
         check(pending.reused(), "lane permutation or row within a block defeated reuse");
-        volume.read_rows(rows, out, q4::PleAccess::Decode, &pending);
+        volume.read_rows(rows, out, q4::PleAccess::Decode, {2}, &pending);
         check(rows_match(rows, out) && volume.counters().ahead_used == 3 && volume.counters().ahead_issued == 3 &&
               volume.counters().reads - before.reads == 3 && volume.counters().hits == before.hits,
               "hint bytes, duplicate submission or false host credit");
         // Partial cancellation, and then a host fill while the hint is outstanding.
-        volume.start_anchors(pending, reader, next, Mode::Ahead);
+        volume.start_anchors(pending, reader, next, {2}, Mode::Ahead);
         rows = {1, 33};
-        volume.start_anchors(pending, reader, rows);
+        volume.start_anchors(pending, reader, rows, {2});
         check(!pending.reused() && pending.blocks() == 2, "stale pair after partial cancellation");
         out.resize(rows.size() * kRowBytes);
-        volume.read_rows(rows, out, q4::PleAccess::Decode, &pending);
+        volume.read_rows(rows, out, q4::PleAccess::Decode, {2}, &pending);
         check(rows_match(rows, out), "partial cancellation bytes");
         rows = {17000, 17500};
-        volume.start_anchors(pending, reader, rows, Mode::Ahead);
+        volume.start_anchors(pending, reader, rows, {2}, Mode::Ahead);
         check(rows_match(rows, read(volume, rows)), "intervening demand bytes");
-        volume.start_anchors(pending, reader, rows);
+        volume.start_anchors(pending, reader, rows, {2});
         check(pending.reused() == !cached && pending.blocks() == (cached ? 0U : 2U), "stale Clock recheck");
-        volume.read_rows(rows, out, q4::PleAccess::Decode, &pending);
+        volume.read_rows(rows, out, q4::PleAccess::Decode, {2}, &pending);
         check(rows_match(rows, out), "intervening demand corrupted hint");
-        volume.start_anchors(pending, reader, next, Mode::Ahead);
+        volume.start_anchors(pending, reader, next, {2}, Mode::Ahead);
         pending.clear();
         check(!pending.blocks() && !pending.reused(), "idle release left hint live");
-        volume.start_anchors(pending, reader, next, Mode::Ahead); // destructor drains
+        volume.start_anchors(pending, reader, next, {2}, Mode::Ahead); // destructor drains
     }
     set_cache_env(nullptr);
 }
 
 void test_lead(const std::filesystem::path& path, const q4::NgramTableConfig& table) {
     using Mode = q4::NgramVolume::AnchorMode;
-    using Policy = q4::PleIssuePolicy;
-    Policy auto_issue(Policy::Mode::Auto);
-    for (auto [blocks, count] : {std::pair{15, 1}, {16, 2}, {32, 2}, {33, 3}, {49, 4}, {63, 4}, {64, 1}}) {
-        check(auto_issue.tail_issuers(blocks) == static_cast<unsigned>(count) &&
-              Policy(Policy::Mode::Aio).tail_issuers(blocks) == 1 &&
-              Policy(Policy::Mode::Pread).tail_issuers(blocks) == 1, "tail issue boundary or forced override");
-    }
-    auto_issue.observe_probe(16, 2000000);
-    check(auto_issue.tail_issuers(32) == 1, "split AIO interfered with pool fallback");
-    // Split AIO is a separate control. Even on that arm, an active
-    // lead reserves the pool unless an explicit issuer overrides it.
     ::setenv("INFERNIX_RTX_PLE_AIO_STALL_US", "100000000", 1);
+    ::setenv("INFERNIX_RTX_PLE_WARM", "1", 1);
+    {
+        set_cache_env("0");
+        q4::NgramVolume volume(path, table);
+        volume.join_metadata();
+        for (unsigned n : {15, 16, 23, 24, 32, 33, 49, 63, 64}) {
+            std::vector<std::uint32_t> rows;
+            for (unsigned j = 0; j < n; ++j) { rows.push_back(j * kRowsPerBlock); }
+            const auto prior = volume.counters();
+            check(rows_match(rows, read(volume, rows, q4::PleAccess::Decode)) &&
+                  volume.counters().split_aio - prior.split_aio == (n >= 16 && n < 24 ? n : 0) &&
+                  volume.counters().pread_reads - prior.pread_reads == (n >= 24 ? n : 0),
+                  "split control must respect admission and burst boundaries");
+        }
+    }
+    ::setenv("INFERNIX_RTX_PLE_WARM", "0", 1);
+    // Cold automatic readers and the explicit lead override use the pool.
     for (bool proactive : {true, false}) {
         ::setenv("INFERNIX_RTX_PLE_LEAD_POOL", proactive ? "1" : "0", 1);
         for (const char* mode : {"", "0", "8"}) {
@@ -421,16 +427,16 @@ void test_lead(const std::filesystem::path& path, const q4::NgramTableConfig& ta
                 q4::NgramVolume::AnchorRead anchor, lead;
                 volume.reserve_lead(lead);
                 std::vector<std::uint32_t> rows{2, 1, 68, 34, 37, 2};
-                volume.start_anchors(anchor, anchor_reader, {rows.data(), 2});
-                volume.start_anchors(lead, lead_reader, {rows.data() + 2, 4}, Mode::Lead, &anchor);
+                volume.start_anchors(anchor, anchor_reader, {rows.data(), 2}, {1});
+                volume.start_anchors(lead, lead_reader, {rows.data() + 2, 4}, {1}, Mode::Lead, &anchor);
                 check(lead.blocks() == 2, "wrong offset match or anchor duplicate");
                 for (unsigned j = 0; j < 31; ++j) { rows.push_back(1000 + j * 32); }
                 std::vector<std::byte> out(rows.size() * kRowBytes);
-                volume.read_rows(rows, out, q4::PleAccess::Decode, &anchor, &lead);
+                volume.read_rows(rows, out, q4::PleAccess::Decode, {1}, &anchor, &lead);
                 const auto stats = volume.counters();
-                const bool pool = *mode == '8' || (!*mode && proactive);
+                const bool pool = *mode != '0';
                 check(rows_match(rows, out) && stats.lead_reads == 2 && stats.anchor_reads == 1 &&
-                      stats.reads == 34 && stats.split_aio == (!*mode && !proactive ? 31U : 0U) &&
+                      stats.reads == 34 && stats.split_aio == 0 &&
                       stats.pread_reads == (pool ? 34U : 0U), "three-group reassembly, split AIO or accounting");
             }
         }
@@ -567,7 +573,7 @@ void test_metadata(const std::filesystem::path& path, const q4::NgramTableConfig
     failed.finish_startup();
     check(failed.metadata_stats().errors == 1 && failed.metadata_stats().ns &&
           failed.aio_stats().reason == q4::PleIssuePolicy::Reason::Startup &&
-          rows_match(rows, read(failed, rows)) && failed.counters().pread_reads == 2,
+          rows_match(rows, read(failed, rows, q4::PleAccess::Decode)) && failed.counters().pread_reads == 2,
           "failed metadata walk did not leave cold demand on the pool");
 #endif
     ::setenv("INFERNIX_RTX_PLE_WARM", "0", 1);
@@ -581,93 +587,92 @@ void test_hybrid(const std::filesystem::path& path, const q4::NgramTableConfig& 
     using Policy = q4::PleIssuePolicy;
     using Path = Policy::Path;
     using Volume = q4::NgramVolume;
-    Policy policy(Policy::Mode::Hybrid);
-    check(policy.pool_min() == 24 && Policy::kHybridPoolMin == 24 &&
-          policy.cooldown_ns() == Policy::kStallCooldownMs * 1000000ULL && Policy::kStallCooldownMs == 10000,
-          "Wave 12 hybrid defaults");
-    for (unsigned n = 0; n <= 65; ++n) {
-        const auto expected = !n ? Path::Aio : n < 24 ? Path::MonitoredAio : Path::Pread;
-        check(policy.dispatch(n, false) == expected && policy.tail_issuers(n) == 1, "hybrid size boundary");
-        check(policy.dispatch(n, true) == (!n ? Path::Aio : Path::Pread), "pending warm must use pool");
-        check(policy.dispatch(n, false, true) == (!n ? Path::Aio : Path::Pread), "prompt scan reached AIO");
+    using namespace std::chrono_literals;
+    const auto t = Policy::Time{} + 1s;
+    for (const auto mode : {Policy::Mode::Hybrid, Policy::Mode::Split}) {
+        Policy sizes(mode);
+        for (unsigned n = 0; n <= 65; ++n) {
+            for (bool warm : {false, true}) {
+                Policy::Batch batch(sizes, n, warm, t);
+                const auto expected = !n ? Path::Aio : warm && n < 24 ? Path::MonitoredAio : Path::Pread;
+                check(batch.path() == expected, "warm and cold size boundary");
+                batch.finish(t + 1ns);
+            }
+        }
+        check(sizes.stats(t).calls == 23 && sizes.stats(t).blocks == 276, "wrong monitored volume");
+        auto settings = Policy::defaults;
+        settings.rounds = 0; // isolate wall-clock expiry under unbounded foreground churn
+        Policy policy(mode, 24, 2000, settings);
+        const auto issue = [&](unsigned n, Policy::Time start, auto duration, Path expected) {
+            Policy::Batch group(policy, n, true, start);
+            check(group.path() == expected, "wrong route during stall and recovery");
+            group.finish(start + duration);
+        };
+        issue(2, t, 2080000ns, Path::MonitoredAio);
+        issue(16, t + 3ms, 2640001ns, Path::MonitoredAio);
+        const auto end = t + 3ms + 2640001ns;
+        const auto deadline = end + 10s;
+        const auto stats = policy.stats(end);
+        check(stats.reason == Policy::Reason::Cooldown && stats.stalls == 1 &&
+              stats.blocks == 18 && stats.calls == 2, "threshold equality or spike miscounted");
+        for (int i = 0; i < 8192; ++i) {
+            issue(1 + i % 65, end + i * 1us, 1ns, Path::Pread);
+        }
+        issue(1, deadline - 1ns, 1ns, Path::Pread);
+        issue(24, deadline, 1s, Path::Pread);
+        check(policy.stats(deadline).resumes == 0 && policy.stats(deadline).cooled > 0,
+              "burst claimed recovery or cooldown was bypassed");
+        issue(1, deadline + 1s, 2040001ns, Path::MonitoredAio);
+        const auto again = deadline + 1s + 2040001ns + 20s;
+        issue(1, again - 1ns, 1ns, Path::Pread);
+        issue(23, again, 1ns, Path::MonitoredAio);
+        const auto recovered = policy.stats(again + 1ns);
+        check(recovered.calls == 4 && recovered.stalls == 2 && recovered.resumes == 2 &&
+              recovered.reason == Policy::Reason::None, "cooldown failed to rearm or release at equality");
+        Policy::Batch owner(policy, 1, true, again + 2ns);
+        Policy::Batch contender(policy, 1, true, again + 3ns);
+        check(owner.path() == Path::MonitoredAio && contender.path() == Path::Pread,
+              "concurrent groups shared the AIO permit");
+        owner.finish(again + 4ns);
+        issue(1, again + 5ns, 1ns, Path::Pread);
+        contender.finish(again + 7ns);
+        issue(1, again + 8ns, 1ns, Path::MonitoredAio);
+        check(policy.stats(again + 9ns).busy == 2, "lost active pool group");
+        policy.disable(Policy::Reason::Startup);
+        issue(1, again + 1h, 1ns, Path::Pread);
+        check(policy.stats(again + 1h).reason == Policy::Reason::Startup, "incomplete startup aged out");
     }
-    // Injected steady-clock stamps make the bounded cooldown exact.
-    constexpr std::uint64_t t0 = 5000000000ULL, cool = Policy::kStallCooldownMs * 1000000ULL;
-    policy.complete_at(t0, Path::MonitoredAio, 2, 2080000);
-    check(policy.dispatch_at(t0, 16, false) == Path::MonitoredAio && policy.reason_at(t0) == Policy::Reason::None,
-          "threshold equality selected the pool");
-    policy.complete_at(t0, Path::MonitoredAio, 16, 2640001);
-    check(policy.reason_at(t0) == Policy::Reason::Stall && policy.stats().stalls == 1 &&
-          policy.stats().blocks == 18 && policy.stats().calls == 2, "stall or AIO work miscounted");
-    policy.complete_at(t0 + 1, Path::MonitoredAio, 2, 1); // a late healthy anchor cannot end the cooldown
-    for (std::uint64_t i = 0; i < 8192; ++i) {
-        check(policy.dispatch_at(t0 + i * (cool / 8192), 1 + i % 65, false) == Path::Pread,
-              "hybrid returned to AIO during the stall cooldown");
-    }
-    check(policy.stats().calls == 3 && policy.stats().stalls == 1, "cooldown calls credited to AIO");
-    // Bounded: warm decode groups return to monitored AIO when the window ends; bursts stay on the pool.
-    check(policy.dispatch_at(t0 + cool - 1, 1, false) == Path::Pread &&
-          policy.reason_at(t0 + cool) == Policy::Reason::None &&
-          policy.dispatch_at(t0 + cool, 23, false) == Path::MonitoredAio &&
-          policy.dispatch_at(t0 + cool, 24, false) == Path::Pread &&
-          policy.dispatch_at(t0 + cool, 1, false, true) == Path::Pread, "stall cooldown is not bounded");
-    // A spike within two windows of the previous one doubles the window from
-    // its own completion. A stale slow completion never shortens it.
-    policy.complete_at(t0 + 2 * cool, Path::MonitoredAio, 1, 5000000);
-    policy.complete_at(t0 + cool, Path::MonitoredAio, 1, 5000000);
-    check(policy.dispatch_at(t0 + 4 * cool - 1, 1, false) == Path::Pread &&
-          policy.dispatch_at(t0 + 4 * cool, 1, false) == Path::MonitoredAio && policy.stats().stalls == 3,
-          "repeated spike did not double the window, or a stale stamp shortened it");
-    // A persistently slow drive: each first group after a window stalls again.
-    // The window doubles up to 16x the base, then stays there.
-    std::uint64_t at = t0 + 4 * cool, window = 2 * cool;
-    for (int i = 0; i < 6; ++i) {
-        policy.complete_at(at, Path::MonitoredAio, 1, 5000000);
-        window = std::min(window * 2, 16 * cool);
-        check(policy.dispatch_at(at + window - 1, 1, false) == Path::Pread &&
-              policy.dispatch_at(at + window, 1, false) == Path::MonitoredAio, "stall backoff not bounded at 16x");
-        at += window;
-    }
-    // An isolated spike long after the last one starts again from the base window.
-    at += 100 * cool;
-    policy.complete_at(at, Path::MonitoredAio, 1, 5000000);
-    check(policy.dispatch_at(at + cool - 1, 1, false) == Path::Pread &&
-          policy.dispatch_at(at + cool, 1, false) == Path::MonitoredAio && policy.stats().stalls == 10,
-          "isolated spike inherited the escalated window");
-    // Lifetime causes still win; cooldown 0 restores the Wave 11 lifetime Stall latch.
-    Policy lifetime(Policy::Mode::Hybrid, Policy::kHybridPoolMin, 2000, 0);
-    lifetime.complete_at(t0, Path::MonitoredAio, 16, 2640001);
-    check(lifetime.dispatch_at(t0 + 100 * cool, 1, false) == Path::Pread &&
-          lifetime.reason_at(t0 + 100 * cool) == Policy::Reason::Stall, "cooldown 0 lost the lifetime latch");
-    Policy startup(Policy::Mode::Hybrid);
-    startup.latch(Policy::Reason::Startup);
-    startup.complete_at(t0, Path::MonitoredAio, 16, 2640001);
-    check(startup.dispatch_at(t0 + 100 * cool, 1, false) == Path::Pread &&
-          startup.reason_at(t0 + 100 * cool) == Policy::Reason::Startup, "stall cooldown cleared a Startup latch");
-    Policy single(Policy::Mode::Hybrid);
-    single.complete(single.dispatch(1, false), 1, 2040001);
-    check(single.dispatch(1, false) == Path::Pread, "singleton bypassed AIO feedback");
-    Policy tight(Policy::Mode::Hybrid, 64, 300);
-    tight.complete(Path::MonitoredAio, 2, 380000);
-    check(tight.dispatch(16, false) == Path::MonitoredAio, "custom 300 us equality latched");
-    tight.complete(Path::MonitoredAio, 16, 940001);
-    check(tight.dispatch(16, false) == Path::Pread, "custom 300 us threshold did not latch");
+    Policy tight(Policy::Mode::Hybrid, 24, 300);
+    Policy::Batch first_group(tight, 2, true, t);
+    first_group.finish(t + 380000ns);
+    Policy::Batch second_group(tight, 16, true, t + 1ms);
+    second_group.finish(t + 1ms + 940001ns);
+    check(tight.stats(t + 2ms).stalls == 1 && tight.stats(t + 2ms).calls == 2, "custom threshold ignored");
+    Policy failed(Policy::Mode::Hybrid);
+    { Policy::Batch abandoned(failed, 1, true); }
+    check(failed.stats().errors == 1 && failed.stats().calls == 0 &&
+          failed.stats().reason == Policy::Reason::Cooldown, "failed AIO leaked a permit or credited a read");
+    const auto later = Policy::Clock::now() + 11s;
+    Policy::Batch retry(failed, 1, true, later);
+    check(retry.path() == Path::MonitoredAio, "exception permanently closed AIO");
+    retry.finish(later + 1ns);
 
     set_cache_env("8");
     ::unsetenv("INFERNIX_RTX_PLE_PREAD_THREADS");
     ::unsetenv("INFERNIX_RTX_PLE_HYBRID");
     ::unsetenv("INFERNIX_RTX_PLE_WARM");
     constexpr auto cutoff = "INFERNIX_RTX_PLE_POOL_MIN", base = "INFERNIX_RTX_PLE_AIO_STALL_US";
-    for (const char* bad : {"1", "65", "x"}) {
+    for (const char* bad : {"1", "25", "65", "x"}) {
         ::setenv(cutoff, bad, 1);
         check(throws<std::invalid_argument>([&] { Volume bad_open(path, table); }), "invalid pool cutoff");
     }
     ::unsetenv(cutoff);
-    for (const char* bad : {"3600001", "x", "-1"}) {
-        ::setenv("INFERNIX_RTX_PLE_AIO_COOLDOWN_MS", bad, 1);
-        check(throws<std::invalid_argument>([&] { Volume bad_open(path, table); }), "invalid stall cooldown");
+    for (const char* key : {"INFERNIX_RTX_PLE_AIO_COOLDOWN_MS", "INFERNIX_RTX_PLE_AIO_COOLDOWN_ROUNDS",
+                            "INFERNIX_RTX_PLE_LONG_POOL_FROM"}) {
+        ::setenv(key, "2147483648", 1);
+        check(throws<std::invalid_argument>([&] { Volume bad_open(path, table); }), "out-of-range PLE policy");
+        ::unsetenv(key);
     }
-    ::unsetenv("INFERNIX_RTX_PLE_AIO_COOLDOWN_MS");
     ::setenv(base, "49", 1);
     check(throws<std::invalid_argument>([&] { Volume bad_open(path, table); }), "invalid stall threshold");
     // Make route tests independent of filesystem latency. Exact threshold
@@ -680,7 +685,7 @@ void test_hybrid(const std::filesystem::path& path, const q4::NgramTableConfig& 
     Volume volume(path, table);
 #ifdef ASTRA_WRAP_PREAD
     const std::vector<std::uint32_t> cold{32, 64};
-    check(rows_match(cold, read(volume, cold)) && volume.counters().pread_reads == 2 &&
+    check(rows_match(cold, read(volume, cold, q4::PleAccess::Decode)) && volume.counters().pread_reads == 2 &&
           !volume.metadata_stats().ns, "cold demand waited for metadata or bypassed pool");
     {
         std::lock_guard lock(depth::mutex);
@@ -704,32 +709,33 @@ void test_hybrid(const std::filesystem::path& path, const q4::NgramTableConfig& 
         rows.push_back((100 + b) * kRowsPerBlock);
         rows.push_back(rows.back() + 1);
     }
-    volume.start_anchors(anchor, first, std::span(rows).first(4));
-    volume.start_anchors(lead, second, std::span(rows).first(8), Volume::AnchorMode::Lead, &anchor);
+    volume.start_anchors(anchor, first, std::span(rows).first(4), {1});
+    volume.start_anchors(lead, second, std::span(rows).first(8), {1}, Volume::AnchorMode::Lead, &anchor);
     Volume::Admission ticket;
     std::vector<std::byte> out(rows.size() * kRowBytes);
-    volume.read_rows(rows, out, q4::PleAccess::Decode, &anchor, &lead, &ticket);
+    volume.read_rows(rows, out, q4::PleAccess::Decode, {1}, &anchor, &lead, &ticket);
     const auto aio = volume.aio_stats();
     check(rows_match(rows, out) && lead.blocks() == 2 && volume.counters().reads - prior.reads == 67 &&
-          volume.counters().pread_reads == prior.pread_reads + 63 && !volume.counters().split_aio &&
-          aio.calls == 2 && aio.blocks == 4 && !aio.stalls,
-          "expected hybrid groups 2+2 on AIO and the 63-block burst on the pool after coalescing");
+          volume.counters().pread_reads - prior.pread_reads + aio.blocks == 67 && !volume.counters().split_aio &&
+          aio.calls <= 1 && aio.blocks == 2 * aio.calls && !aio.stalls, "lead or 63-block tail entered AIO");
     check(ticket.pending() && !volume.cached(rows), "gather published Clock before gate");
     const auto before = volume.counters().read_ns;
     const auto ns = volume.admit(ticket);
     check(!ticket.pending() && volume.admit(ticket) == 0 && volume.cached(rows) &&
           volume.counters().admit_rows == rows.size() && volume.counters().admit_ns == ns &&
           volume.counters().read_ns == before + ns, "deferred cost or duplicate admission");
-    volume.read_rows(rows, out, q4::PleAccess::Decode, nullptr, nullptr, &ticket);
-    check(!ticket.pending() && rows_match(rows, out) && volume.aio_stats().calls == 2, "hot rows reissued");
+    volume.read_rows(rows, out, q4::PleAccess::Decode, {1}, nullptr, nullptr, &ticket);
+    check(!ticket.pending() && rows_match(rows, out) && volume.aio_stats().calls == aio.calls, "hot rows reissued");
+    const auto before_burst = volume.counters().pread_reads;
     rows.resize(64);
     for (unsigned i = 0; i < rows.size(); ++i) { rows[i] = (200 + i) * kRowsPerBlock; }
-    check(rows_match(rows, read(volume, rows)) && volume.counters().pread_reads - prior.pread_reads == 63 + 64,
+    check(rows_match(rows, read(volume, rows, q4::PleAccess::Decode)) && volume.counters().pread_reads - before_burst == 64,
           "64 distinct cold blocks did not reach pool");
     ::setenv(cutoff, "3", 1);
     Volume tuned(path, table);
     tuned.join_metadata();
-    check(rows_match({0, 32}, read(tuned, {0, 32})) && rows_match({64, 96, 128}, read(tuned, {64, 96, 128})) &&
+    check(rows_match({0, 32}, read(tuned, {0, 32}, q4::PleAccess::Decode)) &&
+          rows_match({64, 96, 128}, read(tuned, {64, 96, 128}, q4::PleAccess::Decode)) &&
           tuned.aio_stats().blocks == 2 && tuned.counters().pread_reads == 3, "custom cutoff ignored");
     ::unsetenv(cutoff);
     ::unsetenv(base);
@@ -737,9 +743,117 @@ void test_hybrid(const std::filesystem::path& path, const q4::NgramTableConfig& 
     set_cache_env(nullptr);
 }
 
-// Warm-safe Hybrid with confirmed leads uses monitored AIO after MetadataWarm
-// succeeds, keeps >=24-block bursts on the pool (Wave 12), and latches
-// Startup conservatively when MetadataWarm is disabled.
+void test_warm_routes(const std::filesystem::path& path, const q4::NgramTableConfig& table) {
+    using Volume = q4::NgramVolume;
+    using Access = q4::PleAccess;
+    using Mode = Volume::AnchorMode;
+    set_cache_env("0");
+    ::unsetenv("INFERNIX_RTX_PLE_WARM");
+    ::setenv("INFERNIX_RTX_PLE_HOST_PROTECT", "0", 1);
+    ::setenv("INFERNIX_RTX_PLE_AIO_STALL_US", "100000000", 1);
+    Volume volume(path, table);
+    volume.join_metadata();
+    volume.finish_startup();
+    check(volume.probe_reads(8).reads == 8 && volume.aio_stats().calls == 0 &&
+          !volume.counters().reads, "startup probe was charged as decode");
+    const auto gather = [&](unsigned blocks, Access access, unsigned lanes, bool aio) {
+        std::vector<std::uint32_t> rows;
+        for (unsigned j = 0; j < blocks; ++j) {
+            rows.push_back((100 + j) * kRowsPerBlock);
+            rows.push_back(rows.back() + 1);
+        }
+        const auto before = volume.aio_stats();
+        const auto pooled = volume.counters().pread_reads;
+        check(rows_match(rows, read(volume, rows, access, lanes)), "coalesced route permuted rows");
+        const auto after = volume.aio_stats();
+        check(after.calls - before.calls == unsigned(aio) && after.blocks - before.blocks == (aio ? blocks : 0) &&
+              volume.counters().pread_reads - pooled == (aio ? 0 : blocks) && !after.errors && !after.stalls,
+              "wrong reader for access, original lanes or distinct block count");
+    };
+    for (unsigned n : {1, 16, 23, 24, 32, 63, 64}) {
+        gather(n, Access::Decode, 1, n < 24);
+        gather(n, Access::Decode, 2, false);
+        gather(n, Access::Scan, 1, false);
+        gather(n, Access::Ordinary, 1, false);
+    }
+    const std::vector<std::uint32_t> rows{0, 1};
+    std::vector<std::byte> out(rows.size() * kRowBytes);
+    q4::detail::PleReader reader;
+    Volume::AnchorRead anchor;
+    volume.reserve_anchors(anchor);
+    for (unsigned lanes : {1, 2}) {
+        const auto before = volume.aio_stats();
+        volume.start_anchors(anchor, reader, rows, {lanes}, Mode::Ahead);
+        volume.start_anchors(anchor, reader, rows, {lanes});
+        volume.read_rows(rows, out, Access::Decode, {lanes}, &anchor);
+        check(rows_match(rows, out) && anchor.reused() &&
+              volume.aio_stats().blocks - before.blocks == (lanes == 1 ? 1U : 0U),
+              "thin paired anchor entered AIO or warm singleton lost eligibility");
+    }
+    const auto check_history = [&](Volume& v, unsigned history, bool pooled) {
+        const auto before = v.aio_stats();
+        const auto reads = v.counters().pread_reads;
+        v.read_rows(rows, out, Access::Decode, {1, history});
+        check(rows_match(rows, out), "history-dependent demand changed bytes");
+        Volume::AnchorRead early;
+        v.reserve_anchors(early);
+        v.start_anchors(early, reader, rows, {1, history}, Mode::Ahead);
+        v.start_anchors(early, reader, rows, {1, history});
+        v.read_rows(rows, out, Access::Decode, {1, history}, &early);
+        const auto after = v.aio_stats();
+        check(rows_match(rows, out) && early.reused() && after.calls - before.calls == (pooled ? 0U : 2U) &&
+              after.long_pool - before.long_pool == (pooled ? 2U : 0U) &&
+              v.counters().pread_reads - reads == (pooled ? 2U : 0U), "history cutoff or retained anchor");
+    };
+    check_history(volume, 65535, false);
+    check_history(volume, 65536, true);
+    check_history(volume, 100000, true);
+    check_history(volume, 1, false);
+    {
+        ::setenv("INFERNIX_RTX_PLE_LONG_POOL_FROM", "0", 1);
+        Volume unbounded(path, table);
+        ::unsetenv("INFERNIX_RTX_PLE_LONG_POOL_FROM");
+        unbounded.finish_startup();
+        check_history(unbounded, 100000, false);
+    }
+#ifdef ASTRA_WRAP_PREAD
+    // Keep a real pool worker inside pread. A separate single-lane miss
+    // must use another worker and complete before the lead can be released.
+    Volume::AnchorRead lead;
+    volume.reserve_lead(lead);
+    {
+        std::lock_guard lock(depth::mutex);
+        depth::strides.clear();
+        depth::held_offset = table.header_bytes;
+        depth::hold_warm = true;
+    }
+    const auto busy = volume.aio_stats().busy;
+    volume.start_anchors(lead, reader, rows, {1}, Mode::Lead);
+    {
+        std::unique_lock lock(depth::mutex);
+        check(depth::cv.wait_for(lock, std::chrono::seconds(3), [] { return depth::strides.size() == 1; }),
+              "lead did not reach pool");
+    }
+    gather(1, Access::Decode, 1, false);
+    {
+        std::lock_guard lock(depth::mutex);
+        check(!depth::timed_out && volume.aio_stats().busy == busy + 1, "contender waited or bypassed pool");
+        depth::hold_warm = false;
+    }
+    depth::cv.notify_all();
+    volume.read_rows(rows, out, Access::Decode, {1}, nullptr, &lead);
+    depth::held_offset = 0;
+    check(rows_match(rows, out), "overlapping lead failed to join");
+    gather(1, Access::Decode, 1, true);
+#endif
+    ::unsetenv("INFERNIX_RTX_PLE_HOST_PROTECT");
+    ::unsetenv("INFERNIX_RTX_PLE_AIO_STALL_US");
+    ::setenv("INFERNIX_RTX_PLE_WARM", "0", 1);
+    set_cache_env(nullptr);
+}
+
+// A retained warm anchor may run before the lead. Once the full demand is
+// known, a single leftover block from a wide gather still belongs to the pool.
 void test_warm_hybrid_lead(const std::filesystem::path& path, const q4::NgramTableConfig& table) {
     using Volume = q4::NgramVolume;
     using Mode = Volume::AnchorMode;
@@ -763,21 +877,23 @@ void test_warm_hybrid_lead(const std::filesystem::path& path, const q4::NgramTab
         std::vector<std::uint32_t> rows(32);
         for (unsigned j = 0; j < rows.size(); ++j) { rows[j] = (600 + j) * kRowsPerBlock; }
         const auto group = std::span(rows).first(16);
-        volume.start_anchors(anchor, first, group, Mode::Ahead);
-        volume.start_anchors(anchor, first, group);
-        volume.start_anchors(lead, second, std::span(rows).subspan(15, 16), Mode::Lead, &anchor);
+        volume.start_anchors(anchor, first, group, {1}, Mode::Ahead);
+        volume.start_anchors(anchor, first, group, {1});
+        volume.start_anchors(lead, second, std::span(rows).subspan(15, 16), {1}, Mode::Lead, &anchor);
         Volume::Admission ticket;
         std::vector<std::byte> out(rows.size() * kRowBytes);
-        volume.read_rows(rows, out, q4::PleAccess::Decode, &anchor, &lead, &ticket);
+        volume.read_rows(rows, out, q4::PleAccess::Decode, {1}, &anchor, &lead, &ticket);
         check(rows_match(rows, out) && anchor.reused() && lead.blocks() == 15 && ticket.pending(),
               "warm hybrid lead gather mismatch");
         (void)volume.admit(ticket);
         const auto aio = volume.aio_stats();
-        check(aio.reason == Reason::None && aio.calls >= 3 && aio.blocks == 32 && !aio.stalls &&
-              volume.counters().pread_reads == 0, "warm hybrid did not keep small lead/demand on AIO");
+        check(aio.reason == Reason::None && aio.calls <= 1 && aio.blocks == 16 * aio.calls && !aio.stalls &&
+              volume.counters().pread_reads + aio.blocks == 32, "lead or singleton burst tail bypassed pool");
+        const auto before_burst = volume.counters().pread_reads;
         std::vector<std::uint32_t> burst(64);
         for (unsigned j = 0; j < burst.size(); ++j) { burst[j] = (800 + j) * kRowsPerBlock; }
-        check(rows_match(burst, read(volume, burst)) && volume.counters().pread_reads == 64,
+        check(rows_match(burst, read(volume, burst, q4::PleAccess::Decode)) &&
+              volume.counters().pread_reads - before_burst == 64,
               "64-block cold burst bypassed pool under warm hybrid");
     }
     // Disabled PLE_WARM + finish_startup() must conservatively latch Startup.
@@ -788,7 +904,7 @@ void test_warm_hybrid_lead(const std::filesystem::path& path, const q4::NgramTab
         unwarmed.reserve_lead(lead);
         unwarmed.finish_startup();
         const std::vector<std::uint32_t> rows{0, kRowsPerBlock};
-        check(unwarmed.aio_stats().reason == Reason::Startup && rows_match(rows, read(unwarmed, rows)) &&
+        check(unwarmed.aio_stats().reason == Reason::Startup && rows_match(rows, read(unwarmed, rows, q4::PleAccess::Decode)) &&
               unwarmed.counters().pread_reads == 2 && unwarmed.aio_stats().calls == 0,
               "unwarmed volume entered AIO after finish_startup");
     }
@@ -824,7 +940,7 @@ void test_lead_pool(const std::filesystem::path& path, const q4::NgramTableConfi
             depth::hold_warm = true;
         }
 #endif
-        volume.start_anchors(anchor, first, group, Mode::Ahead);
+        volume.start_anchors(anchor, first, group, {1}, Mode::Ahead);
 #ifdef ASTRA_WRAP_PREAD
         if (!r) {
             // Hold all 16 preads. Planning and rejecting predictions
@@ -840,11 +956,11 @@ void test_lead_pool(const std::filesystem::path& path, const q4::NgramTableConfi
             depth::cv.notify_all();
         }
 #endif
-        volume.start_anchors(anchor, first, group);
-        volume.start_anchors(lead, second, std::span(rows).subspan(15, 16), Mode::Lead, &anchor);
+        volume.start_anchors(anchor, first, group, {1});
+        volume.start_anchors(lead, second, std::span(rows).subspan(15, 16), {1}, Mode::Lead, &anchor);
         Volume::Admission ticket;
         std::vector<std::byte> out(rows.size() * kRowBytes);
-        volume.read_rows(rows, out, q4::PleAccess::Decode, &anchor, &lead, &ticket);
+        volume.read_rows(rows, out, q4::PleAccess::Decode, {1}, &anchor, &lead, &ticket);
         total += rows.size();
         check(rows_match(rows, out) && anchor.reused() && lead.blocks() == 15 &&
               ticket.pending() && !volume.cached(rows), "early admission or anchor/lead gather mismatch");
@@ -872,7 +988,7 @@ void test_admission(const std::filesystem::path& path, const q4::NgramTableConfi
             std::vector<std::uint32_t> rows(3072);
             for (unsigned i = 0; i < rows.size(); ++i) { rows[i] = i / 2 + 41; }
             std::vector<std::byte> out(rows.size() * kRowBytes);
-            volume.read_rows(rows, out, q4::PleAccess::Scan, nullptr, nullptr, &ticket);
+            volume.read_rows(rows, out, q4::PleAccess::Scan, {1}, nullptr, nullptr, &ticket);
             const bool cached = *cache != '0';
             check(rows_match(rows, out) && ticket.pending() == (cached && enabled) &&
                   volume.cached(rows) == (cached && !enabled), "scan bytes or pre-gate visibility");
@@ -888,7 +1004,7 @@ void test_admission(const std::filesystem::path& path, const q4::NgramTableConfi
     Volume::Admission ticket;
     const std::vector<std::uint32_t> rows{101, 555};
     std::vector<std::byte> out(rows.size() * kRowBytes);
-    volume.read_rows(rows, out, q4::PleAccess::Decode, nullptr, nullptr, &ticket);
+    volume.read_rows(rows, out, q4::PleAccess::Decode, {1}, nullptr, nullptr, &ticket);
     check(ticket.pending(), "default deferred route absent");
     (void)read(volume, {808, 809, 810});
     std::fill(out.begin(), out.end(), std::byte{0xff});
@@ -944,7 +1060,7 @@ void test_long_pair(const std::filesystem::path& path, const q4::NgramTableConfi
         const auto misses = dir.misses();
         std::vector<std::byte> stage(misses.size() * kRowBytes);
         q4::NgramVolume::Admission ticket;
-        volume.read_rows(misses, stage, access, nullptr, nullptr, &ticket);
+        volume.read_rows(misses, stage, access, {static_cast<std::size_t>(shape.batch())}, nullptr, nullptr, &ticket);
         // Consume in reverse CTA order, before host admission. A slot can
         // stand for its exact row ID once all bytes of its fill were checked.
         for (auto i = ids.size(); i-- > 0;) {
@@ -983,33 +1099,6 @@ void test_long_pair(const std::filesystem::path& path, const q4::NgramTableConfi
 }
 
 void test_issue(const std::filesystem::path& path, const q4::NgramTableConfig& table) {
-    using Policy = q4::PleIssuePolicy;
-    for (auto mode : {Policy::Mode::Auto, Policy::Mode::Hybrid}) {
-        Policy startup(mode);
-        startup.observe_probe(7, 10000000);
-        startup.observe_probe(16, 999999);
-        startup.observe_probe(64, 64 * 21000);
-        check(startup.reason() == Policy::Reason::None, "small or healthy probe triggered pread");
-        startup.observe_probe(64, 64 * 165000);
-        startup.observe_probe(64, 64 * 21000);
-        check(startup.reason() == Policy::Reason::Startup && startup.dispatch(1, false) == Policy::Path::Pread,
-              "slow startup probe ignored");
-        // A slow automatic group selects the pool for exactly one bounded cooldown.
-        Policy policy(mode);
-        constexpr std::uint64_t t0 = 7000000000ULL, cool = Policy::kStallCooldownMs * 1000000ULL;
-        const auto first = policy.dispatch_at(t0, 16, false);
-        check(first == Policy::Path::MonitoredAio, "warm automatic group bypassed monitored AIO");
-        policy.complete_at(t0, first, 16, 14000000);
-        for (unsigned i = 0; i < 1024; ++i) {
-            const auto now = t0 + i * (cool / 1024);
-            const auto path = policy.dispatch_at(now, 16, false);
-            check(path == Policy::Path::Pread && policy.reason_at(now) == Policy::Reason::Stall,
-                  "automatic issue retried AIO during the cooldown");
-            policy.complete_at(now, path, 16, 1000);
-        }
-        check(policy.dispatch_at(t0 + cool, 16, false) == Policy::Path::MonitoredAio &&
-              policy.stats().stalls == 1 && policy.stats().calls == 1, "automatic issue never left the cooldown");
-    }
     constexpr auto name = "INFERNIX_RTX_PLE_PREAD_THREADS";
     for (auto bad : {"1", "7", "17", "-1", "8x"}) {
         ::setenv(name, bad, 1);
@@ -1047,8 +1136,8 @@ void test_issue(const std::filesystem::path& path, const q4::NgramTableConfig& t
             q4::NgramVolume::AnchorRead early;
             depth::arrived = 0;
             depth::target = n;
-            volume.start_anchors(early, reader, std::span(batch).first(n / 4));
-            volume.read_rows(batch, out, q4::PleAccess::Decode, &early);
+            volume.start_anchors(early, reader, std::span(batch).first(n / 4), {1});
+            volume.read_rows(batch, out, q4::PleAccess::Decode, {1}, &early);
             check(depth::arrived == n && rows_match(batch, out), "overlapping anchor and demand issue");
             check(volume.counters().pread_reads == 257 + n && volume.counters().anchor_reads == n / 4,
                   "overlap charged a block twice");
@@ -1056,6 +1145,31 @@ void test_issue(const std::filesystem::path& path, const q4::NgramTableConfig& t
 #endif
     }
     ::unsetenv(name);
+    set_cache_env(nullptr);
+}
+
+// Truncate only the synthetic file, after a complete successful walk. An
+// actual short AIO must fail the gather, put the next miss on the pool, and
+// leave both rows uncached. The injected-clock test covers the later retry.
+void test_monitored_error(const std::filesystem::path& path, const q4::NgramTableConfig& table) {
+    set_cache_env("8");
+    ::unsetenv("INFERNIX_RTX_PLE_WARM");
+    q4::NgramVolume volume(path, table);
+    volume.join_metadata();
+    volume.finish_startup();
+    std::filesystem::resize_file(path, table.file_bytes - kBlockBytes);
+    const std::vector<std::uint32_t> rows{13, kRows - 1};
+    check(throws<std::runtime_error>([&] { (void)read(volume, rows, q4::PleAccess::Decode); }),
+          "short monitored AIO did not propagate");
+    const auto stats = volume.aio_stats();
+    check(stats.errors == 1 && stats.reason == q4::PleIssuePolicy::Reason::Cooldown &&
+          !stats.calls && !stats.stalls && !volume.cached({rows.data(), 1}) &&
+          !volume.cached({rows.data() + 1, 1}), "failed AIO published rows or reported a successful group");
+    check(rows_match({13}, read(volume, {13}, q4::PleAccess::Decode)) &&
+          volume.counters().pread_reads == 1 && volume.aio_stats().cooled == 1,
+          "failed AIO did not recover through the pool");
+    std::filesystem::resize_file(path, table.file_bytes);
+    ::setenv("INFERNIX_RTX_PLE_WARM", "0", 1);
     set_cache_env(nullptr);
 }
 
@@ -1070,22 +1184,22 @@ void test_anchor_error(const std::filesystem::path& path, const q4::NgramTableCo
     std::vector<std::byte> out(rows.size() * kRowBytes);
     q4::NgramVolume::AnchorRead early;
     volume.reserve_anchors(early);
-    volume.start_anchors(early, reader, {rows.data() + 1, 1}, q4::NgramVolume::AnchorMode::Ahead);
-    volume.start_anchors(early, reader, {rows.data() + 1, 1});
+    volume.start_anchors(early, reader, {rows.data() + 1, 1}, {1}, q4::NgramVolume::AnchorMode::Ahead);
+    volume.start_anchors(early, reader, {rows.data() + 1, 1}, {1});
     check(early.reused(), "short hint was silently reissued");
     q4::NgramVolume::Admission ticket;
     check(throws<std::runtime_error>([&] {
-        volume.read_rows(rows, out, q4::PleAccess::Decode, &early, nullptr, &ticket);
+        volume.read_rows(rows, out, q4::PleAccess::Decode, {1}, &early, nullptr, &ticket);
     }) && !ticket.pending(), "short early read lost or failed gather armed admission");
     check(!volume.cached({rows.data(), 1}), "failed join published late rows");
-    volume.start_anchors(early, reader, {rows.data() + 1, 1}, q4::NgramVolume::AnchorMode::Lead);
+    volume.start_anchors(early, reader, {rows.data() + 1, 1}, {1}, q4::NgramVolume::AnchorMode::Lead);
     check(throws<std::runtime_error>([&] {
-        volume.read_rows(rows, out, q4::PleAccess::Decode, nullptr, &early, &ticket);
+        volume.read_rows(rows, out, q4::PleAccess::Decode, {1}, nullptr, &early, &ticket);
     }) && !ticket.pending() && !volume.cached({rows.data(), 1}), "failed confirmed lead published or was ignored");
     const std::vector<std::uint32_t> good{1, 8, 77};
-    volume.start_anchors(early, reader, {good.data(), 1});
+    volume.start_anchors(early, reader, {good.data(), 1}, {1});
     out.resize(good.size() * kRowBytes);
-    volume.read_rows(good, out, q4::PleAccess::Decode, &early);
+    volume.read_rows(good, out, q4::PleAccess::Decode, {1}, &early);
     check(rows_match(good, out), "fresh round after a failed anchor read");
     std::vector<std::uint32_t> trunc;
     for (unsigned j = 0; j < 31; ++j) { trunc.push_back((100 + j) * kRowsPerBlock); }
@@ -1135,7 +1249,7 @@ void anchor_samples(const std::filesystem::path& path, const q4::NgramTableConfi
                 q4::detail::PleReader::Round reads(selected);
                 const auto start = std::chrono::steady_clock::now();
                 if (overlap) {
-                    volume.start_anchors(early, anchors, heads);
+                    volume.start_anchors(early, anchors, heads, {1});
                 } else {
                     reads.run([&] {
                         try { volume.read_rows(heads, std::span(out).first(a * kRowBytes), q4::PleAccess::Decode); }
@@ -1144,7 +1258,7 @@ void anchor_samples(const std::filesystem::path& path, const q4::NgramTableConfi
                 }
                 reads.run([&] {
                     try {
-                        if (!error) { volume.read_rows(rows, out, q4::PleAccess::Decode, &early); }
+                        if (!error) { volume.read_rows(rows, out, q4::PleAccess::Decode, {1}, &early); }
                     } catch (...) { error = std::current_exception(); }
                 });
                 reads.wait();
@@ -1374,6 +1488,7 @@ int main(int argc, char** argv) {
         test_metadata(path, table);
         test_issue(path, table);
         test_hybrid(path, table);
+        test_warm_routes(path, table);
         test_warm_hybrid_lead(path, table);
         test_lead_pool(path, table);
         test_admission(path, table);
@@ -1418,6 +1533,7 @@ int main(int argc, char** argv) {
         ::setenv("INFERNIX_RTX_PLE_PREAD_THREADS", "0", 1);
         test_anchor_error(path, table);
         ::unsetenv("INFERNIX_RTX_PLE_PREAD_THREADS");
+        test_monitored_error(path, table);
         test_partial_slab(path);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: %s\n", error.what());

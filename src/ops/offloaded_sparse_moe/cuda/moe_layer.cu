@@ -33,6 +33,7 @@
 #include "ops/ggml/ggml_tile.cuh"
 #include "ops/fp8_block/fp8_exact.h"
 #include "ops/offloaded_sparse_moe/cuda/a16_limbs.cuh"
+#include "ops/offloaded_sparse_moe/cuda/combine_plan.h"
 #include "ops/offloaded_sparse_moe/cuda/wide_expert.h"
 #include "ops/offloaded_sparse_moe/nvfp4_a8.h"
 #include "infernix/ops/lossless_linear.h"
@@ -2817,14 +2818,14 @@ __global__ void __launch_bounds__(kThreads, 4)
     }
 }
 
-int persistent_narrow_ctas() {
-    static const int ctas = [] {
+int moe_sm_count() {
+    static const int count = [] {
         int dev = 0, sms = 0;
         CUDA_CHECK(cudaGetDevice(&dev));
         CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
-        return sms * 4;
+        return sms;
     }();
-    return ctas;
+    return count;
 }
 
 #include "ops/offloaded_sparse_moe/cuda/narrow_a4_omma.cuh"
@@ -2876,7 +2877,7 @@ void launch_expert_pass(const bf16* x, const MoeDispatch& dispatch, const MoeExp
     (void)configured;
     const bool unstaged_direct = source.staging_slots == 0 && source.fetch.request == nullptr && phase == PassPhase::All;
     if (use_xplane) {
-        const int persistent = persistent_narrow_ctas();
+        const int persistent = moe_sm_count() * 4;
         if (part != PassPart::Down) {
             CUDA_CHECK(pdl::launch_with(
                 unstaged_direct ? pdl::Dependency::Programmatic : pdl::Dependency::Serialized,
@@ -5925,19 +5926,9 @@ void moe_combine_inject(const Tensor& outputs, const MoeRouting& routing, const 
                                      vec_elems == norm_threads &&
                                      (want_inv_rms || aligned_16(next_norm_weight->data)) &&
                                      aligned_16(next_norm_out->data);
-        // When next_norm is not fused, spread CTAs across up to 24 SMs (<= sm_count()/2 on GB10 so
-        // pdl::enter() triggers the next HyperConnection mixer immediately while combine runs) while
-        // keeping 128-bit uint4 vector loads/stores.
-        int threads = norm_threads;
-        if (!fused_next_norm && vec_elems % 32 == 0) {
-            if (columns <= 3 && (vec_elems / 32) * columns <= 24) {
-                threads = 32;
-            } else if (vec_elems % 64 == 0 && columns <= 6 && (vec_elems / 64) * columns <= 24) {
-                threads = 64;
-            } else if (vec_elems % 128 == 0 && columns <= 12 && (vec_elems / 128) * columns <= 24) {
-                threads = 128;
-            }
-        }
+        static const int half_wave = rtx_tma_half_wave_ctas(moe_sm_count(), rtx_feature("INFERNIX_RTX_COMBINE_WAVE"));
+        const int threads = ::infernix::ops::detail::combine_threads(vec_elems, columns, norm_threads,
+                                                                      fused_next_norm, half_wave);
         const pdl::LaunchConfig cfg{dim3((vec_elems + threads - 1) / threads, columns), dim3(threads), 0, stream};
         const void* nn_w   = (fused_next_norm && !want_inv_rms) ? next_norm_weight->data : nullptr;
         bf16*       nn_out = fused_next_norm ? static_cast<bf16*>(next_norm_out->data) : nullptr;

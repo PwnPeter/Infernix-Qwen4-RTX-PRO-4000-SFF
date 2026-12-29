@@ -552,6 +552,18 @@ INFERNIX_OP_TEST(vq_attention) {
                     }
                 }
                 failures += run_call(g, storage, c, "tree W=" + std::to_string(w));
+                // A single row with ragged coverage still uses the wide verification
+                // tile for both two-KV-head geometries. Check zeroed tail columns,
+                // all ancestor exclusions and the ordinary causal mask separately.
+                if (w == 16 && g.kv_heads == 2) {
+                    auto solo = c;
+                    solo.prefix.resize(1);
+                    solo.valid = {w - 3};
+                    solo.tree.resize(w);
+                    failures += run_call(g, storage, solo, "tree W=16 B=1 masked");
+                    solo.tree.clear();
+                    failures += run_call(g, storage, solo, "verify W=16 B=1 masked");
+                }
                 c.envelope_keys = 40000;
                 failures += run_call(g, storage, c, "tree W=" + std::to_string(w) + " 8-column");
             }

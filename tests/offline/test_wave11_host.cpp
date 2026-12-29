@@ -67,16 +67,30 @@ void check_defaults() {
     const GdnControlWidths w;
     require(w.maximum == 16 && !w.accepts(1) && w.accepts(2) && w.accepts(8) && w.accepts(16) && !w.accepts(17),
             "GDN control default width mismatch");
+    for (const auto* key : {"INFERNIX_RTX_L2", "INFERNIX_RTX_TMA_WAVE", "INFERNIX_RTX_QSA_MAP",
+                            "INFERNIX_RTX_COMBINE_WAVE", "INFERNIX_RTX_VISION_FUSE", "INFERNIX_RTX_QSA_BINS",
+                            "INFERNIX_RTX_QSA_PROMPT", "INFERNIX_RTX_VISION_QKV"}) {
+        ::unsetenv(key);
+        require(infernix::rtx_feature(key), "validated RTX feature defaulted off");
+        ::setenv(key, "0", 1);
+        require(!infernix::rtx_feature(key), "RTX feature ignored opt-out");
+        ::unsetenv(key);
+    }
+    using namespace std::chrono_literals;
     Policy p(Policy::Mode::Hybrid);
-    // Warm 16-block AIO at 1.5 ms stays on MonitoredAio; > 2.0 + 0.64 ms selects the pool. Since
-    // Wave 12 the selection lasts one bounded cooldown (Wave 12 host test), not the process lifetime.
-    constexpr std::uint64_t t0 = 3000000000ULL;
-    p.complete_at(t0, Policy::Path::MonitoredAio, 16, 1500000);
-    require(p.dispatch_at(t0, 16, false) == Policy::Path::MonitoredAio && p.stats().stalls == 0,
-            "warm 1.5 ms AIO false-latched");
-    p.complete_at(t0, Policy::Path::MonitoredAio, 16, 2640001);
-    require(p.dispatch_at(t0, 1, false) == Policy::Path::Pread && p.reason_at(t0) == Policy::Reason::Stall &&
-            p.stats().stalls == 1, "slow >2.64 ms AIO did not select the pool");
+    const auto t = Policy::Time{} + 1s;
+    Policy::Batch fast(p, 16, true, t);
+    fast.finish(t + 1500us);
+    Policy::Batch slow(p, 16, true, t + 2ms);
+    require(slow.path() == Policy::Path::MonitoredAio && p.stats(t + 2ms).stalls == 0,
+            "warm 1.5 ms AIO triggered cooldown");
+    slow.finish(t + 5ms);
+    require(p.stats(t + 5ms).reason == Policy::Reason::Cooldown && p.stats(t + 5ms).stalls == 1,
+            "slow 3 ms AIO did not enter cooldown");
+    Policy::Batch resumed(p, 1, true, t + 5ms + 10s);
+    require(resumed.path() == Policy::Path::MonitoredAio && p.stats(t + 5ms + 10s).resumes == 1,
+            "cooldown did not expire");
+    resumed.finish(t + 6ms + 10s);
 }
 } // namespace
 

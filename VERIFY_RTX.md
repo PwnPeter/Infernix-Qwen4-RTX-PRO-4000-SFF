@@ -1,4 +1,4 @@
-# Build & Verification Guide — Infernix Qwen4 35B A3B (`SM 12.0a`, v1.1.0)
+# Build & Verification Guide — Infernix Qwen4 35B A3B (`SM 12.0a`, v1.2.0)
 
 ## 1. Prerequisites
 
@@ -47,4 +47,4 @@ python3 bench/rtx_needle_audit.py --dry-run
 python3 bench/rtx_needle_audit.py --base-url http://127.0.0.1:8080 --out /tmp/needles.json
 ```
 
-Run `/usr/local/bin/infernix-perplexity` inside the container image against the pinned artifacts to verify `1M`-token perplexity parity (`5.158` vs `5.161` reference), or run `tests/run_offline.sh` on a CUDA 13.3 host to verify all `38/38` offline host CTests, `74 × sm_120a` cubins (`0` PTX), and both GDN SASS ordering gates.
+Run `/usr/local/bin/infernix-perplexity` inside the container image against the pinned artifacts to verify `1M`-token perplexity parity (`5.158` vs `5.161` reference), or run `tests/run_offline.sh` on a CUDA 13.3 host to verify all `41/41` offline host CTests, `74 × sm_120a` cubins (`0` PTX, `<= 13` stack exceptions), and both GDN SASS ordering gates.

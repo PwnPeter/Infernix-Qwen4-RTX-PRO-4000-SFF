@@ -2,6 +2,7 @@
 #include "ops/op_family.h"
 #include "ops/op_tester.h"
 
+#include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <vector>
@@ -64,6 +65,48 @@ int run_case(const char* label, std::int32_t rows, std::int32_t columns, std::ui
     return failures;
 }
 
+int fused_case(int width, int rows, bool residual, ops::GeluMode mode) {
+    const std::size_t count = static_cast<std::size_t>(width) * rows;
+    std::vector<float> b(width), y(count), x(count);
+    fill_uniform(b, 401, -2.f, 2.f);
+    fill_uniform(y, 402, -8.f, 8.f);
+    fill_uniform(x, 403, -4.f, 4.f);
+    round_to_bf16(b);
+    round_to_bf16(y);
+    round_to_bf16(x);
+    auto expected = add_bias_oracle(b, y);
+    std::vector<std::uint16_t> exact(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        const double z = bf16_to_f32(f32_to_bf16(static_cast<float>(expected[i])));
+        if (residual) {
+            expected[i] = x[i] + z;
+            exact[i] = f32_to_bf16(static_cast<float>(expected[i]));
+        } else {
+            const double nonlinear = mode == ops::GeluMode::Exact ? std::erf(z / std::sqrt(2.0))
+                : std::tanh(0.79788456080286535588 * (z + 0.044715 * z * z * z));
+            expected[i] = 0.5 * z * (1.0 + nonlinear);
+        }
+    }
+    const auto bias = encode_bf16(b), projection = encode_bf16(y), input = encode_bf16(residual ? x : y);
+    GuardedDeviceBuffer db(bias.size() * 2), dy(count * 2), dx(count * 2);
+    db.copy_from_host(bias.data(), db.bytes());
+    dy.copy_from_host(projection.data(), dy.bytes());
+    dx.copy_from_host(input.data(), dx.bytes());
+    Tensor bt(db.data(), DType::BF16, {width}), yt(dy.data(), DType::BF16, {width, rows});
+    Tensor xt(dx.data(), DType::BF16, {width, 2, rows / 2});
+    if (residual) { ops::add_bias_residual_add(bt, yt, xt, nullptr); }
+    else { ops::add_bias_gelu(bt, xt, mode, nullptr); }
+    cuda_synchronize();
+    int failures = verify_pointwise("fused bias", from_device_bf16(dx.data(), count), expected,
+                                    residual ? add_bias_bf16_criterion() : PointwiseCriterion{2.e-6, 4.05e-3});
+    if (residual) {
+        failures += verify_exact("residual bits", from_device<std::uint16_t>(dx.data(), count), exact);
+        failures += verify_exact("projection unchanged", from_device<std::uint16_t>(dy.data(), count), projection);
+    }
+    failures += verify_exact("bias unchanged", from_device<std::uint16_t>(db.data(), width), bias);
+    return failures + db.verify_guards("bias") + dy.verify_guards("projection") + dx.verify_guards("output");
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(add_bias) {
@@ -79,6 +122,9 @@ INFERNIX_OP_TEST(add_bias) {
     // The BF16x2 route (an even width that is not a multiple of 8) and the scalar route (odd).
     failures += run_case("add_bias [1154,33]", 1154, 33, 401u);
     failures += run_case("add_bias [1151,7]", 1151, 7, 501u);
+    for (int w : {1152, 1151}) { failures += fused_case(w, 256, true, ops::GeluMode::Exact); }
+    for (int w : {4304, 4303}) { failures += fused_case(w, 256, false, ops::GeluMode::Tanh); }
+    for (int w : {4608, 4607}) { failures += fused_case(w, 64, false, ops::GeluMode::Exact); }
     std::cout << (failures ? "FAIL" : "OK") << " add_bias\n";
     return failures ? 1 : 0;
 }

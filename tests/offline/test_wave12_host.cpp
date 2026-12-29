@@ -4,6 +4,7 @@
 #include "core/ssd_weights.h"
 #include "models/qwen4_exp/program/ngram_volume.h"
 #include "ops/qsa/score_map.cuh"
+#include "ops/offloaded_sparse_moe/cuda/combine_plan.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -77,22 +78,53 @@ void check_work_map() {
     }
 }
 
+void check_combine() {
+    for (int t = 1; t <= 128; ++t) {
+        for (int budget : {24, 35}) {
+            const int threads = combine_threads(256, t, 256, false, budget);
+            const int expected = budget == 35 ? (t <= 4 ? 32 : t <= 8 ? 64 : t <= 17 ? 128 : 256)
+                                               : (t <= 3 ? 32 : t <= 6 ? 64 : t <= 12 ? 128 : 256);
+            require(threads == expected && 256 % threads == 0, "combine coverage or half-wave cutoff");
+            require(combine_threads(256, t, 256, true, budget) == 256, "split a norm reduction");
+            require(combine_threads(192, t, 192, false, budget) == (t <= 3 ? 32 : t <= 6 ? 64 : 192),
+                    "changed non-Qwen4 combine shape");
+        }
+    }
+}
+
 void check_ple_policy() {
+    using namespace std::chrono_literals;
     using Policy = infernix::models::qwen4_exp::PleIssuePolicy;
-    using Path   = Policy::Path;
-    constexpr std::uint64_t t0 = 9000000000ULL, cool = Policy::kStallCooldownMs * 1000000ULL;
+    using Path = Policy::Path;
     Policy p(Policy::Mode::Hybrid);
-    // Small warm decode groups use monitored AIO; bursts and prompt scans use the pool unmonitored.
-    require(p.dispatch_at(t0, 23, false) == Path::MonitoredAio && p.dispatch_at(t0, 24, false) == Path::Pread &&
-            p.dispatch_at(t0, 1, false, true) == Path::Pread, "burst or scan routing");
-    for (int i = 0; i < 64; ++i) { p.complete_at(t0, Path::Pread, 64, 500000000); } // pool latency never trips
-    require(p.reason_at(t0) == Policy::Reason::None && p.stats().stalls == 0 && p.stats().calls == 0,
-            "pool burst tripped the AIO stall decision");
-    p.complete_at(t0, Path::MonitoredAio, 8, 9000000); // a transient NVMe spike
-    require(p.dispatch_at(t0 + cool / 2, 8, false) == Path::Pread && p.reason_at(t0 + cool / 2) == Policy::Reason::Stall,
-            "spike did not start the cooldown");
-    require(p.dispatch_at(t0 + cool, 8, false) == Path::MonitoredAio && p.stats().stalls == 1,
-            "cooldown did not end after its bound");
+    auto now = Policy::Time{} + 1s;
+    const auto issue = [&](int blocks, bool warm, int history, Path want, auto duration) {
+        Policy::Batch batch(p, blocks, warm, now, history);
+        require(batch.path() == want, "unexpected issue path");
+        now += duration;
+        batch.finish(now);
+    };
+    issue(24, true, 0, Path::Pread, 9ms);
+    issue(1, false, 0, Path::Pread, 9ms);
+    issue(23, true, 65535, Path::MonitoredAio, 2920us);
+    require(!p.stats(now).stalls, "pool or exact threshold tripped AIO");
+    for (int rounds : {64, 128, 256, 256, 64}) {
+        issue(8, true, 0, Path::MonitoredAio, 2321us);
+        require(p.stats(now).reason == Policy::Reason::Cooldown, "stall did not close admission");
+        issue(1, false, 0, Path::Pread, 1us);
+        issue(1, true, 65536, Path::Pread, 1us);
+        {
+            Policy::Batch lead(p, 1, false, now);
+            issue(1, true, 0, Path::Pread, 1us);
+            lead.finish(now);
+        }
+        for (int i = 0; i < rounds; ++i) { issue(1, true, 0, Path::Pread, 1us); }
+        if (p.stats(now).stalls == 4) { issue(1, true, 0, Path::MonitoredAio, 1us); }
+    }
+    issue(1, true, 0, Path::MonitoredAio, 1us);
+    const auto stats = p.stats(now);
+    require(stats.resumes == 5 && stats.cooled == 768 && stats.busy == 5 && stats.long_pool == 5 &&
+            stats.stalls == 5 && stats.reason == Policy::Reason::None, "cooldown credits or clean retry reset");
 }
 } // namespace
 
@@ -100,6 +132,7 @@ int main() {
     require(infernix::ssd_only_weights(), "INFERNIX_SSD_ONLY_WEIGHTS=1 required");
     check_pair_descriptor();
     check_work_map();
+    check_combine();
     check_ple_policy();
-    std::puts("PASS Wave 12 host checks: two-tile QSA descriptor/work map, burst-safe PLE AIO cooldown");
+    std::puts("PASS combine and host checks: two-tile QSA descriptor/work map, burst-safe PLE AIO cooldown");
 }

@@ -24,7 +24,8 @@ void dispatch_variant(const Tensor& x, const Weight& first_weight, Tensor& first
                             static_cast<__nv_bfloat16*>(second_out.data)};
     auto operands = q8_linear_operands(x, first_weight);
     operands.rows = 2 * kRows;
-    launch_q8_a16_mma<Schedule>(operands, output, LinearIdentityEpilogue{}, stream);
+    launch_q8_a16_mma<Schedule, Q8MmaIdentityRows<Schedule>, 2 * kRows, kHidden>(
+        operands, output, LinearIdentityEpilogue{}, stream);
 }
 
 void require_adjacent(const Weight& first_weight, const Weight& second_weight) {

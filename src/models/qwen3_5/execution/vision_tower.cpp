@@ -2,6 +2,7 @@
 
 #include "core/layout.h"
 #include "core/nvtx.h"
+#include "core/ssd_weights.h"
 #include "models/qwen3_5/execution/vision_weight_stream.h"
 #include "infernix/ops/add_bias.h"
 #include "infernix/ops/gelu.h"
@@ -74,6 +75,32 @@ void vision_embed(cudaStream_t stream, const VisionConfig& config, const VisionP
     ops::vision_pos_embed_add(position_table, pos_indices, pos_weights, x, stream);
 }
 
+namespace {
+bool fuse_bias() {
+    static const bool enabled = rtx_feature("INFERNIX_RTX_VISION_FUSE");
+    return enabled;
+}
+
+void add_projection(const Tensor& bias, Tensor& projected, Tensor& x, cudaStream_t stream) {
+    if (fuse_bias()) {
+        ops::add_bias_residual_add(bias, projected, x, stream);
+    } else {
+        ops::add_bias(bias, projected, stream);
+        ops::residual_add(projected, x, stream);
+    }
+}
+
+void activate(const Tensor& bias, Tensor& x, ops::GeluMode mode, cudaStream_t stream) {
+    if (fuse_bias()) {
+        ops::add_bias_gelu(bias, x, mode, stream);
+    } else {
+        ops::add_bias(bias, x, stream);
+        ops::gelu(x, mode, stream);
+    }
+}
+
+} // namespace
+
 void vision_layer(DeviceExecutionView execution, const VisionConfig& config, const VisionBlockParameters& block,
                   const Tensor& position_ids, std::int32_t segment_length, const VisionLayerBuffers& buffers,
                   Tensor& x) {
@@ -90,7 +117,6 @@ void vision_layer(DeviceExecutionView execution, const VisionConfig& config, con
                 ops::layer_norm(x, block.norm1.weight, block.norm1.bias, 1.0e-6F, h, stream);
                 project(h, block.qkv, qkv, buffers.qkv_scratch, stream);
             }
-            ops::add_bias(block.qkv_bias, qkv, stream);
             const std::size_t plane_bytes = static_cast<std::size_t>(H) * 2;
             Tensor q(qkv.data, DType::BF16, {D, heads, patches});
             Tensor k(static_cast<unsigned char*>(qkv.data) + plane_bytes, DType::BF16, {D, heads, patches});
@@ -98,7 +124,13 @@ void vision_layer(DeviceExecutionView execution, const VisionConfig& config, con
             q.nb[2] = qkv.nb[1];
             k.nb[2] = qkv.nb[1];
             v.nb[2] = qkv.nb[1];
-            ops::rope(position_ids, D, 10'000.0F, q, k, execution);
+            static const bool fuse_qkv = rtx_feature("INFERNIX_RTX_VISION_QKV");
+            if (fuse_bias() && fuse_qkv && heads == 16 && D == 72) {
+                ops::add_bias_vision_rope(block.qkv_bias, position_ids, qkv, stream);
+            } else {
+                ops::add_bias(block.qkv_bias, qkv, stream);
+                ops::rope(position_ids, D, 10'000.0F, q, k, execution);
+            }
             Tensor attended_heads = attended.view({D, heads, patches});
             ops::packed_softmax_attention(q, k, v, {D, heads, heads},
                                           static_cast<float>(1.0 / std::sqrt(static_cast<double>(D))),
@@ -106,8 +138,7 @@ void vision_layer(DeviceExecutionView execution, const VisionConfig& config, con
         }
         Tensor projected(buffers.qkv.data, DType::BF16, {H, patches});
         project(attended, block.output, projected, buffers.projection_scratch, stream);
-        ops::add_bias(block.output_bias, projected, stream);
-        ops::residual_add(projected, x, stream);
+        add_projection(block.output_bias, projected, x, stream);
     }
     {
         nvtx::ScopedRange mlp_range(nvtx::Name::VisionMlp, nvtx::Category::PostMixer, 0);
@@ -118,11 +149,9 @@ void vision_layer(DeviceExecutionView execution, const VisionConfig& config, con
             ops::layer_norm(x, block.norm2.weight, block.norm2.bias, 1.0e-6F, h, stream);
             project(h, block.fc1, up, buffers.up_scratch, stream);
         }
-        ops::add_bias(block.fc1_bias, up, stream);
-        ops::gelu(up, ops::GeluMode::Tanh, stream);
+        activate(block.fc1_bias, up, ops::GeluMode::Tanh, stream);
         project(up, block.fc2, down, buffers.down_scratch, stream);
-        ops::add_bias(block.fc2_bias, down, stream);
-        ops::residual_add(down, x, stream);
+        add_projection(block.fc2_bias, down, x, stream);
     }
 }
 
@@ -135,8 +164,7 @@ void vision_merge(cudaStream_t stream, const VisionConfig& config, const VisionP
     Tensor merged = normalized.view({dim(config.merger_width()), tokens});
     Tensor hidden = buffers.hidden;
     project(merged, parameters.merger_fc1, hidden, buffers.first_scratch, stream);
-    ops::add_bias(parameters.merger_fc1_bias, hidden, stream);
-    ops::gelu(hidden, ops::GeluMode::Exact, stream);
+    activate(parameters.merger_fc1_bias, hidden, ops::GeluMode::Exact, stream);
     project(hidden, parameters.merger_fc2, output, buffers.second_scratch, stream);
     ops::add_bias(parameters.merger_fc2_bias, output, stream);
 }
