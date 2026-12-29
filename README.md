@@ -63,14 +63,14 @@ All `This Engine v1.1` figures below were measured live on one `60 W`-capped SFF
 
 ### Same-GPU Community Landscape (`RTX PRO 4000 Blackwell SFF · 432 GB/s` Only, verified 2026-12-29)
 
-| Stack | SFF Config | Precision | C1 Decode | Notes & Source |
+| Stack | Config | Quant | C1 tok/s | Notes & Source |
 | :--- | :--- | :--- | ---: | :--- |
-| **This Engine v1.1 (Code)** | **1× 60W cap** | Quant NVFP4 | **233.8** | 259.7/GHz · 5,916 PP · 15 s boot |
-| **This Engine v1.1 (Prose)** | **1× 60W cap** | Quant NVFP4 | **129.5** | 143.9/GHz · 535.9 C2 srv · 1.20 s vision |
-| Basalt v0.7.3 | 1× 70W stock | Quant NVFP4 | 310.1 | [JSON](https://github.com/jesdga95/basalt/blob/main/docs/community/runs/qwen4-35b-a3b/5339c0c6f121.json) · agg (165.1 prose) · +16.7% TDP |
-| Basalt NVFP4 (sweep) | 2× 70W stock | Quant NVFP4 | 185.0 | [llamaperf](https://llamaperf.com/report/ad9c1ac8-bbc8-4438-8540-15817789eb0c) · avg (387 peak) |
-| Strata | 2× 70W stock | Quant mixed | 84.0 | [Reddit](https://www.reddit.com/r/LocalLLM/comments/1yiqpkm/15_local_llm_setups_on_2_70_w_rtx_pro_4000_sff/) · 15-setup SFF sweep |
-| llama.cpp | 2× 70W stock | Quant GGUF | 71.0 | [Reddit](https://www.reddit.com/r/LocalLLM/comments/1yiqpkm/15_local_llm_setups_on_2_70_w_rtx_pro_4000_sff/) · 15-setup SFF sweep |
+| **This Engine (Code)** | **1× 60W cap** | NVFP4 | **233.8** | 259.7/GHz · 5,916 PP · 15s boot |
+| **This Engine (Prose)** | **1× 60W cap** | NVFP4 | **129.5** | 143.9/GHz · 535.9 C2 · 1.20s vis |
+| Basalt v0.7.3 | 1× 70W SFF | NVFP4 | 310.1 | [JSON](https://github.com/jesdga95/basalt/blob/main/docs/community/runs/qwen4-35b-a3b/5339c0c6f121.json) · agg (165.1 prose) · +17% W |
+| Basalt (sweep) | 2× 70W SFF | NVFP4 | 185.0 | [llamaperf](https://llamaperf.com/report/ad9c1ac8-bbc8-4438-8540-15817789eb0c) · avg (387 peak) |
+| Strata | 2× 70W SFF | Mixed | 84.0 | [Reddit](https://www.reddit.com/r/LocalLLM/comments/1yiqpkm/15_local_llm_setups_on_2_70_w_rtx_pro_4000_sff/) · 15-setup SFF sweep |
+| llama.cpp | 2× 70W SFF | GGUF | 71.0 | [Reddit](https://www.reddit.com/r/LocalLLM/comments/1yiqpkm/15_local_llm_setups_on_2_70_w_rtx_pro_4000_sff/) · 15-setup SFF sweep |
 
 <sub>*All rates in tok/s on verified **NVIDIA RTX PRO 4000 Blackwell SFF** (`432 GB/s` GDDR7 ECC, `70 W` stock TDP; our card is capped to `60 W`). Non-SFF variants (such as the Full-Height `672 GB/s / 140 W` card) and unverified-TDP entries are strictly excluded for an apples-to-apples comparison.*<br>
 *`vLLM` / `SGLang` / `TensorRT-LLM` / `ExLlamaV3`: no verified public `RTX PRO 4000 Blackwell SFF` (`432 GB/s`) Qwen4-35B-A3B benchmark found as of 2026-12-29.*</sub>
