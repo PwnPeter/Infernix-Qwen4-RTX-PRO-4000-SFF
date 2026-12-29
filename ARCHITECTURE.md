@@ -6,7 +6,7 @@
 
 ### 1.1 Default-ON GDN Control & Paired Decode (`GDN_CONTROL=1`, `GDN_CONTROL_PAIR=1`)
 - Enables the fused Gated DeltaNet speculative control matrix (`T=2..16`) and paired-lane control path (`gdn_control.h`) by default across solo and concurrent lanes (`0` NaNs, `0` pre-wait activation loads, `0` `LDG.E.CONSTANT`, `0` spills verified by both `gdn_order.awk` and `gdn_order_mma.awk` SASS gates).
-- Delivers **`+2.1%` to `+2.5%` clock-normalized (`tok/s/GHz`) gains** across prefill and decode while pushing `2×75K` dual-lane decode to **`218.5 tok/s/GHz`**.
+- Delivers **+21.1% to +26.8% prompt prefill gains** (up to **5,916 tok/s** at 4K) and **+11.8% dual-lane `2× 75K` decode** (**196.7 tok/s**) while running strictly under a 60 W power cap.
 
 ### 1.2 Two-Tile QSA Descriptor Specialization (`src/ops/qsa/score_map.cuh`, `qsa_select.cu`)
 - Templates `qsa_score_mma_kernel` on descriptor type: when `INFERNIX_RTX_QSA_MAP=1` and `<= 2` row tiles are active, launches with an 8-byte `ScorePair` descriptor, `MmaWorkMap<2>` (single-compare job lookup instead of binary search), and `2 * Tile` shared columns (compiling out the second 32-column read for `Tile <= 32`).
@@ -23,7 +23,7 @@
 
 ## 2. Dual-Lane Long-Context Needle Audit (`bench/rtx_needle_audit.py`)
 - Separates retrieval recall, garbled tokens, misses, and cross-lane bleed across `solo-A`, `solo-B`, `pair-AB`, and `pair-BA` arms at `2×75K` context with barrier-synchronized dual release.
-- Verified **`0` cross-lane bleed** live on `v1.1.0` (`2×75K` dual-lane throughput **`196.68 tok/s` / `218.5 tok/s/GHz`**).
+- Verified **`0` cross-lane bleed** live on `v1.1.0` (`2×75K` dual-lane throughput **196.7 tok/s**, 5,229 tok/s prefill).
 
 ## 3. Offline Verification Gates
 - `74 × sm_120a` native cubins, `0` PTX, `0` foreign architectures on both `infernix-serve` and `infernix-perplexity`.

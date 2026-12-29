@@ -1,181 +1,47 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 756" width="960" height="756" role="img" aria-labelledby="title" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
-  <title id="title">Measured throughput v1.1: this engine at 60W cap vs stock Infernix and RTX PRO 4000 Blackwell SFF 432 GB/s community stacks</title>
-  <defs>
-    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0" stop-color="#76B900"/>
-      <stop offset=".5" stop-color="#38bdf8"/>
-      <stop offset="1" stop-color="#818cf8"/>
-    </linearGradient>
-    <linearGradient id="qwen" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#a5b4fc"/>
-      <stop offset=".5" stop-color="#6366f1"/>
-      <stop offset="1" stop-color="#4f46e5"/>
-    </linearGradient>
-    <linearGradient id="engine" gradientUnits="userSpaceOnUse" x1="220" y1="0" x2="670" y2="0">
-      <stop offset="0" stop-color="#10b981"/>
-      <stop offset="1" stop-color="#38bdf8"/>
-    </linearGradient>
-    <linearGradient id="engineKey" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0" stop-color="#10b981"/>
-      <stop offset="1" stop-color="#38bdf8"/>
-    </linearGradient>
-    <clipPath id="frame"><rect width="960" height="756" rx="14.75"/></clipPath>
-  </defs>
-
-  <!-- Card frame -->
-  <rect x=".75" y=".75" width="958.5" height="754.5" rx="14" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
-  <rect width="960" height="4.5" fill="url(#accent)" clip-path="url(#frame)"/>
-
-  <!-- Header -->
-  <!-- NVIDIA eye -->
-  <rect x="28" y="20" width="38" height="38" rx="9" fill="#0d1706" stroke="#76B900" stroke-opacity=".45" stroke-width="1.25"/>
-  <path transform="translate(33 25) scale(1.1667)" fill="#76B900" d="M8.948 8.798v-1.43a6.7 6.7 0 0 1 .424-.018c3.922-.124 6.493 3.374 6.493 3.374s-2.774 3.851-5.75 3.851c-.398 0-.787-.062-1.158-.185v-4.346c1.528.185 1.837.857 2.747 2.385l2.04-1.714s-1.492-1.952-4-1.952a6.016 6.016 0 0 0-.796.035m0-4.735v2.138l.424-.027c5.45-.185 9.01 4.47 9.01 4.47s-4.08 4.964-8.33 4.964c-.37 0-.733-.035-1.095-.097v1.325c.3.035.61.062.91.062 3.957 0 6.82-2.023 9.593-4.408.459.371 2.34 1.263 2.73 1.652-2.633 2.208-8.772 3.984-12.253 3.984-.335 0-.653-.018-.971-.053v1.864H24V4.063zm0 10.326v1.131c-3.657-.654-4.673-4.46-4.673-4.46s1.758-1.944 4.673-2.262v1.237H8.94c-1.528-.186-2.73 1.245-2.73 1.245s.68 2.412 2.739 3.11M2.456 10.9s2.164-3.197 6.5-3.533V6.201C4.153 6.59 0 10.653 0 10.653s2.35 6.802 8.948 7.42v-1.237c-4.84-.6-6.492-5.936-6.492-5.936z"/>
-  <!-- Qwen pinwheel -->
-  <rect x="74" y="20" width="38" height="38" rx="9" fill="#131129" stroke="#818cf8" stroke-opacity=".5" stroke-width="1.25"/>
-  <path transform="translate(81.45 27.25) scale(0.9792)" fill="url(#qwen)" d="M19.713 2.825h-5.907c0-.251-.066-.503-.196-.728L12.819.728A1.46 1.46 0 0 0 11.559 0h-1.58c-.52 0-1 .275-1.26.728l-2.42 4.19a1.45 1.45 0 0 0 0 1.453l.791 1.37c.26.448.74.727 1.26.727h11.36c.52 0 1-.275 1.26-.728l.79-1.37a1.45 1.45 0 0 0 0-1.451l-.79-1.37a1.46 1.46 0 0 0-1.26-.728zM.195 9.905l2.951 5.115a1.46 1.46 0 0 0-.531.531l-.791 1.37a1.45 1.45 0 0 0 0 1.452l.79 1.37c.26.448.74.727 1.26.727h4.84c.52 0 1-.275 1.26-.728l.79-1.37a1.45 1.45 0 0 0 0-1.451L5.086 7.083a1.46 1.46 0 0 0-1.26-.728h-1.58c-.52 0-1 .276-1.26.728l-.79 1.37a1.45 1.45 0 0 0 0 1.452m15.888 13.367 2.951-5.115c.217.125.469.196.728.196h1.582c.52 0 1-.275 1.26-.728l.79-1.37a1.45 1.45 0 0 0 0-1.451l-2.42-4.191a1.46 1.46 0 0 0-1.259-.728h-1.582c-.52 0-1 .276-1.259.728l-5.678 9.838a1.45 1.45 0 0 0 0 1.452l.79 1.37c.26.448.74.727 1.26.727h1.582c.52 0 1-.275 1.26-.728z"/>
-  <text x="126" y="37" font-size="17.8" font-weight="700" fill="#f0f6fc">v1.1 Throughput vs Stock Infernix &amp; Same-GPU SFF Community Stacks</text>
-  <text x="126" y="55.5" font-size="11.6" font-weight="500" fill="#8b949e">RTX PRO 4000 Blackwell SFF · 432 GB/s GDDR7 ECC · 70 W stock (capped to 60 W) — SFF 432 GB/s only (excl. 672 GB/s / 140 W FH)</text>
-
-  <!-- Legend -->
-  <g font-size="12" font-weight="500" fill="#c9d1d9">
-    <rect x="28" y="75" width="18" height="11" rx="3" fill="url(#engineKey)"/><text x="54" y="84.8" font-weight="600" fill="#f0f6fc">This Engine v1.1 (1× 60W cap · 432 GB/s SFF)</text>
-    <rect x="366" y="75" width="18" height="11" rx="3" fill="#6e7681"/><text x="392" y="84.8">Stock Infernix (1× 60W cap)</text>
-    <rect x="594" y="75" width="18" height="11" rx="3" fill="#6366f1"/><text x="620" y="84.8">Community SFF (1× / 2× 70W stock · 432 GB/s)</text>
-  </g>
-
-  <!-- Panel 1: SAME-CARD 60W PROMPT PREFILL · scale: 450px = 6,500 tok/s (x=220..670) -->
-  <rect x="28" y="98" width="904" height="163" rx="10" fill="#161b22" stroke="#30363d"/>
-  <text x="44" y="118.5" font-size="11" font-weight="700" letter-spacing=".7" fill="#38bdf8">SAME-CARD 60W PROMPT PREFILL VS STOCK INFERNIX (900 MHz WARM)</text>
-  <text x="732" y="118.5" text-anchor="end" font-size="10.5" font-weight="700" letter-spacing=".6" fill="#8b949e">RAW</text>
-  <text x="780" y="118.5" text-anchor="middle" font-size="10.5" font-weight="700" letter-spacing=".6" fill="#8b949e">/ GHZ</text>
-  <text x="875" y="118.5" text-anchor="middle" font-size="10.5" font-weight="700" letter-spacing=".6" fill="#8b949e">VS STOCK</text>
-  <path d="M323.85 129V237M427.69 129V237M531.54 129V237M635.38 129V237" stroke="#30363d" stroke-width="1" fill="none"/>
-  <path d="M220 129V241M323.85 237v4M427.69 237v4M531.54 237v4M635.38 237v4" stroke="#6e7681" stroke-width="1" fill="none"/>
-  <g font-size="11" fill="#8b949e" text-anchor="middle"><text x="220" y="253">0</text><text x="323.85" y="253">1.5K</text><text x="427.69" y="253">3K</text><text x="531.54" y="253">4.5K</text><text x="635.38" y="253">6K</text></g>
-
-  <!-- Cold PP 4K: 5915.9 -> 409.6px; stock 4690 -> 324.7px -->
-  <text x="208" y="149.5" text-anchor="end" font-size="12.5" font-weight="600" fill="#e6edf3">Cold PP 4K</text>
-  <path d="M220 132.5h406.6a3 3 0 0 1 3 3v9a3 3 0 0 1 -3 3h-406.6z" fill="url(#engine)"/>
-  <path d="M220 150h322.2a2.5 2.5 0 0 1 2.5 2.5v4a2.5 2.5 0 0 1 -2.5 2.5h-322.2z" fill="#6e7681"/>
-  <text x="732" y="144.4" text-anchor="end" font-size="13" font-weight="700" fill="#f0f6fc">5,916</text><text x="742" y="144.4" font-size="11.6" fill="#7dd3fc">6,573/GHz</text>
-  <text x="732" y="158.6" text-anchor="end" font-size="11.6" fill="#8b949e">4,690</text><text x="742" y="158.6" font-size="11.6" fill="#8b949e">stock</text>
-  <rect x="830" y="136" width="90" height="22" rx="11" fill="#0f2922" stroke="#34d399" stroke-opacity=".5"/>
-  <text x="875" y="151.2" text-anchor="middle" font-size="11.8" font-weight="700" fill="#6ee7b7">+26.1%</text>
-
-  <!-- Cold PP 51.2K: 5663.2 -> 392.1px; stock 4490 -> 310.8px -->
-  <text x="208" y="185.5" text-anchor="end" font-size="12.5" font-weight="600" fill="#e6edf3">Cold PP 51.2K</text>
-  <path d="M220 168.5h389.1a3 3 0 0 1 3 3v9a3 3 0 0 1 -3 3h-389.1z" fill="url(#engine)"/>
-  <path d="M220 186h308.3a2.5 2.5 0 0 1 2.5 2.5v4a2.5 2.5 0 0 1 -2.5 2.5h-308.3z" fill="#6e7681"/>
-  <text x="732" y="180.4" text-anchor="end" font-size="13" font-weight="700" fill="#f0f6fc">5,663</text><text x="742" y="180.4" font-size="11.6" fill="#7dd3fc">6,292/GHz</text>
-  <text x="732" y="194.6" text-anchor="end" font-size="11.6" fill="#8b949e">4,490</text><text x="742" y="194.6" font-size="11.6" fill="#8b949e">stock</text>
-  <rect x="830" y="172" width="90" height="22" rx="11" fill="#0f2922" stroke="#34d399" stroke-opacity=".5"/>
-  <text x="875" y="187.2" text-anchor="middle" font-size="11.8" font-weight="700" fill="#6ee7b7">+26.1%</text>
-
-  <!-- 100K C1 Prefill: 5339.0 -> 369.6px; stock 4410 -> 305.3px -->
-  <text x="208" y="221.5" text-anchor="end" font-size="12.5" font-weight="600" fill="#e6edf3">100K C1 Prefill</text>
-  <path d="M220 204.5h366.6a3 3 0 0 1 3 3v9a3 3 0 0 1 -3 3h-366.6z" fill="url(#engine)"/>
-  <path d="M220 222h302.8a2.5 2.5 0 0 1 2.5 2.5v4a2.5 2.5 0 0 1 -2.5 2.5h-302.8z" fill="#6e7681"/>
-  <text x="732" y="216.4" text-anchor="end" font-size="13" font-weight="700" fill="#f0f6fc">5,339</text><text x="742" y="216.4" font-size="11.6" fill="#7dd3fc">5,932/GHz</text>
-  <text x="732" y="230.6" text-anchor="end" font-size="11.6" fill="#8b949e">4,410</text><text x="742" y="230.6" font-size="11.6" fill="#8b949e">stock</text>
-  <rect x="830" y="208" width="90" height="22" rx="11" fill="#0f2922" stroke="#34d399" stroke-opacity=".5"/>
-  <text x="875" y="223.2" text-anchor="middle" font-size="11.8" font-weight="700" fill="#6ee7b7">+21.1%</text>
-
-  <!-- Panel 2: SAME-CARD 60W DECODE & CONCURRENCY · scale: 450px = 220 tok/s (2.045 px/tok) -->
-  <rect x="28" y="271" width="904" height="163" rx="10" fill="#161b22" stroke="#30363d"/>
-  <text x="44" y="291.5" font-size="11" font-weight="700" letter-spacing=".7" fill="#a5b4fc">SAME-CARD 60W DECODE &amp; DUAL-LANE VS STOCK (GDN_CONTROL ON)</text>
-  <text x="732" y="291.5" text-anchor="end" font-size="10.5" font-weight="700" letter-spacing=".6" fill="#8b949e">RAW</text>
-  <text x="780" y="291.5" text-anchor="middle" font-size="10.5" font-weight="700" letter-spacing=".6" fill="#8b949e">/ GHZ</text>
-  <text x="875" y="291.5" text-anchor="middle" font-size="10.5" font-weight="700" letter-spacing=".6" fill="#8b949e">VS STOCK</text>
-  <path d="M322.27 302V410M424.55 302V410M526.82 302V410M629.09 302V410" stroke="#30363d" stroke-width="1" fill="none"/>
-  <path d="M220 302V414M322.27 410v4M424.55 410v4M526.82 410v4M629.09 410v4" stroke="#6e7681" stroke-width="1" fill="none"/>
-  <g font-size="11" fill="#8b949e" text-anchor="middle"><text x="220" y="426">0</text><text x="322.27" y="426">50</text><text x="424.55" y="426">100</text><text x="526.82" y="426">150</text><text x="629.09" y="426">200</text></g>
-
-  <!-- Short C1 Prose: 129.5 -> 264.8px; stock 127.0 -> 259.8px -->
-  <text x="208" y="322.5" text-anchor="end" font-size="12.5" font-weight="600" fill="#e6edf3">Short C1 Prose</text>
-  <path d="M220 305.5h261.8a3 3 0 0 1 3 3v9a3 3 0 0 1 -3 3h-261.8z" fill="url(#engine)"/>
-  <path d="M220 323h257.3a2.5 2.5 0 0 1 2.5 2.5v4a2.5 2.5 0 0 1 -2.5 2.5h-257.3z" fill="#6e7681"/>
-  <text x="732" y="317.4" text-anchor="end" font-size="13" font-weight="700" fill="#f0f6fc">129.5</text><text x="742" y="317.4" font-size="11.6" fill="#7dd3fc">143.9/GHz</text>
-  <text x="732" y="331.6" text-anchor="end" font-size="11.6" fill="#8b949e">127.0</text><text x="742" y="331.6" font-size="11.6" fill="#8b949e">stock</text>
-  <rect x="830" y="309" width="90" height="22" rx="11" fill="#0f2922" stroke="#34d399" stroke-opacity=".5"/>
-  <text x="875" y="324.2" text-anchor="middle" font-size="11.8" font-weight="700" fill="#6ee7b7">+2.0%</text>
-
-  <!-- Short C2 Wall: 185.5 -> 379.4px; stock 172.0 -> 351.8px -->
-  <text x="208" y="358.5" text-anchor="end" font-size="12.5" font-weight="600" fill="#e6edf3">Short C2 Wall</text>
-  <path d="M220 341.5h376.4a3 3 0 0 1 3 3v9a3 3 0 0 1 -3 3h-376.4z" fill="url(#engine)"/>
-  <path d="M220 359h349.3a2.5 2.5 0 0 1 2.5 2.5v4a2.5 2.5 0 0 1 -2.5 2.5h-349.3z" fill="#6e7681"/>
-  <text x="732" y="353.4" text-anchor="end" font-size="13" font-weight="700" fill="#f0f6fc">185.5</text><text x="742" y="353.4" font-size="11.6" fill="#7dd3fc">206.1/GHz</text>
-  <text x="732" y="367.6" text-anchor="end" font-size="11.6" fill="#8b949e">172.0</text><text x="742" y="367.6" font-size="11.6" fill="#8b949e">stock</text>
-  <rect x="830" y="345" width="90" height="22" rx="11" fill="#0f2922" stroke="#34d399" stroke-opacity=".5"/>
-  <text x="875" y="360.2" text-anchor="middle" font-size="11.8" font-weight="700" fill="#6ee7b7">+7.8%</text>
-
-  <!-- 2×75K C2 Decode: 196.7 -> 402.3px; stock 176.0 -> 360.0px -->
-  <text x="208" y="394.5" text-anchor="end" font-size="12.5" font-weight="600" fill="#e6edf3">2×75K C2 (0 bleed)</text>
-  <path d="M220 377.5h399.3a3 3 0 0 1 3 3v9a3 3 0 0 1 -3 3h-399.3z" fill="url(#engine)"/>
-  <path d="M220 395h357.5a2.5 2.5 0 0 1 2.5 2.5v4a2.5 2.5 0 0 1 -2.5 2.5h-357.5z" fill="#6e7681"/>
-  <text x="732" y="389.4" text-anchor="end" font-size="13" font-weight="700" fill="#f0f6fc">196.7</text><text x="742" y="389.4" font-size="11.6" fill="#7dd3fc">218.5/GHz</text>
-  <text x="732" y="403.6" text-anchor="end" font-size="11.6" fill="#8b949e">176.0</text><text x="742" y="403.6" font-size="11.6" fill="#8b949e">stock</text>
-  <rect x="830" y="381" width="90" height="22" rx="11" fill="#0f2922" stroke="#34d399" stroke-opacity=".5"/>
-  <text x="875" y="396.2" text-anchor="middle" font-size="11.8" font-weight="700" fill="#6ee7b7">+11.8%</text>
-
-  <!-- Panel 3: RTX PRO 4000 BLACKWELL SFF · 432 GB/s ONLY · C1 DECODE · scale: 437.5px = 350 tok/s (1.25 px/tok, x=220..657.5) -->
-  <rect x="28" y="444" width="904" height="218" rx="10" fill="#161b22" stroke="#30363d"/>
-  <text x="44" y="464.5" font-size="11" font-weight="700" letter-spacing=".7" fill="#a3e635">RTX PRO 4000 BLACKWELL SFF · 432 GB/s ONLY · C1 DECODE</text>
-  <text x="732" y="464.5" text-anchor="end" font-size="10.5" font-weight="700" letter-spacing=".6" fill="#8b949e">TOK/S</text>
-  <text x="780" y="464.5" text-anchor="middle" font-size="10.5" font-weight="700" letter-spacing=".6" fill="#8b949e">DETAIL</text>
-  <text x="875" y="464.5" text-anchor="middle" font-size="10.5" font-weight="700" letter-spacing=".6" fill="#8b949e">SFF CONFIG</text>
-  <path d="M282.5 475V638M345 475V638M407.5 475V638M470 475V638M532.5 475V638M595 475V638M657.5 475V638" stroke="#30363d" stroke-width="1" fill="none"/>
-  <path d="M220 475V642M282.5 638v4M345 638v4M407.5 638v4M470 638v4M532.5 638v4M595 638v4M657.5 638v4" stroke="#6e7681" stroke-width="1" fill="none"/>
-  <g font-size="11" fill="#8b949e" text-anchor="middle"><text x="220" y="654">0</text><text x="282.5" y="654">50</text><text x="345" y="654">100</text><text x="407.5" y="654">150</text><text x="470" y="654">200</text><text x="532.5" y="654">250</text><text x="595" y="654">300</text><text x="657.5" y="654">350</text></g>
-
-  <!-- This Engine v1.1 (Code): 233.8 * 1.25 = 292.25px -->
-  <text x="208" y="493" text-anchor="end" font-size="12.4" font-weight="700" fill="#f0f6fc">This Engine v1.1 (Code)</text>
-  <path d="M220 480.5h289.25a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-289.25z" fill="url(#engine)"/>
-  <text x="732" y="493" text-anchor="end" font-size="13" font-weight="700" fill="#f0f6fc">233.8</text><text x="742" y="493" font-size="11.3" fill="#7dd3fc">259.7/GHz</text>
-  <rect x="830" y="477.5" width="90" height="22" rx="11" fill="#13230a" stroke="#76B900" stroke-opacity=".5"/>
-  <text x="875" y="492.7" text-anchor="middle" font-size="11.1" font-weight="700" fill="#a3e635">1× 60W cap</text>
-
-  <!-- This Engine v1.1 (Prose): 129.5 * 1.25 = 161.88px -->
-  <text x="208" y="520" text-anchor="end" font-size="12.4" font-weight="700" fill="#f0f6fc">This Engine v1.1 (Prose)</text>
-  <path d="M220 507.5h158.88a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-158.88z" fill="url(#engine)"/>
-  <text x="732" y="520" text-anchor="end" font-size="13" font-weight="700" fill="#f0f6fc">129.5</text><text x="742" y="520" font-size="11.3" fill="#7dd3fc">143.9/GHz</text>
-  <rect x="830" y="504.5" width="90" height="22" rx="11" fill="#13230a" stroke="#76B900" stroke-opacity=".5"/>
-  <text x="875" y="519.7" text-anchor="middle" font-size="11.1" font-weight="700" fill="#a3e635">1× 60W cap</text>
-
-  <!-- Basalt v0.7.3 (1x 70W SFF): 310.1 agg = 387.63px; 165.1 prose marker = 206.38px (x=426.38) -->
-  <text x="208" y="547" text-anchor="end" font-size="12.4" font-weight="600" fill="#c9d1d9">Basalt v0.7.3 (agg)</text>
-  <path d="M220 534.5h384.63a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-384.63z" fill="#6366f1"/>
-  <line x1="426.38" y1="534.5" x2="426.38" y2="550.5" stroke="#e0e7ff" stroke-width="1.5" stroke-dasharray="2.5 2"/>
-  <text x="732" y="547" text-anchor="end" font-size="13" font-weight="700" fill="#f0f6fc">310.1</text><text x="742" y="547" font-size="11.3" fill="#a5b4fc">165.1 prose</text>
-  <rect x="830" y="531.5" width="90" height="22" rx="11" fill="#1c1b3a" stroke="#818cf8" stroke-opacity=".5"/>
-  <text x="875" y="546.7" text-anchor="middle" font-size="11.1" font-weight="700" fill="#c7d2fe">1× 70W SFF</text>
-
-  <!-- Basalt NVFP4 (2x 70W SFF sweep): 185.0 avg = 231.25px -->
-  <text x="208" y="574" text-anchor="end" font-size="12.4" font-weight="600" fill="#c9d1d9">Basalt NVFP4 (sweep)</text>
-  <path d="M220 561.5h228.25a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-228.25z" fill="#6366f1"/>
-  <text x="732" y="574" text-anchor="end" font-size="13" font-weight="700" fill="#f0f6fc">185.0</text><text x="742" y="574" font-size="11.3" fill="#a5b4fc">avg (pk 387)</text>
-  <rect x="830" y="558.5" width="90" height="22" rx="11" fill="#1c1b3a" stroke="#818cf8" stroke-opacity=".5"/>
-  <text x="875" y="573.7" text-anchor="middle" font-size="11.1" font-weight="700" fill="#c7d2fe">2× 70W SFF</text>
-
-  <!-- Strata (2x 70W SFF): 84.0 * 1.25 = 105.0px -->
-  <text x="208" y="601" text-anchor="end" font-size="12.4" font-weight="600" fill="#c9d1d9">Strata (sweep)</text>
-  <path d="M220 588.5h102a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-102z" fill="#6366f1"/>
-  <text x="732" y="601" text-anchor="end" font-size="13" font-weight="700" fill="#f0f6fc">84.0</text><text x="742" y="601" font-size="11.3" fill="#a5b4fc">sweep avg</text>
-  <rect x="830" y="585.5" width="90" height="22" rx="11" fill="#1c1b3a" stroke="#818cf8" stroke-opacity=".5"/>
-  <text x="875" y="600.7" text-anchor="middle" font-size="11.1" font-weight="700" fill="#c7d2fe">2× 70W SFF</text>
-
-  <!-- llama.cpp (2x 70W SFF): 71.0 * 1.25 = 88.75px -->
-  <text x="208" y="628" text-anchor="end" font-size="12.4" font-weight="600" fill="#c9d1d9">llama.cpp (sweep)</text>
-  <path d="M220 615.5h85.75a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-85.75z" fill="#6366f1"/>
-  <text x="732" y="628" text-anchor="end" font-size="13" font-weight="700" fill="#f0f6fc">71.0</text><text x="742" y="628" font-size="11.3" fill="#a5b4fc">sweep avg</text>
-  <rect x="830" y="612.5" width="90" height="22" rx="11" fill="#1c1b3a" stroke="#818cf8" stroke-opacity=".5"/>
-  <text x="875" y="627.7" text-anchor="middle" font-size="11.1" font-weight="700" fill="#c7d2fe">2× 70W SFF</text>
-
-  <!-- Apples-to-apples scope note -->
-  <rect x="28" y="672" width="904" height="66" rx="10" fill="#161b22" stroke="#30363d"/>
-  <rect x="28" y="683" width="3" height="44" rx="1.5" fill="#38bdf8"/>
-  <text x="44" y="691" font-size="11" font-weight="700" letter-spacing=".7" fill="#38bdf8">STRICT APPLES-TO-APPLES SCOPE · RTX PRO 4000 BLACKWELL SFF (432 GB/s) · 2026-12-29</text>
-  <g font-size="11.4" fill="#c9d1d9">
-    <text x="44" y="709">All bars measured on NVIDIA RTX PRO 4000 Blackwell SFF (24 GiB, 432 GB/s GDDR7 ECC, 70 W stock); Full-Height (672 GB/s / 140 W) excluded.</text>
-    <text x="44" y="726">This Engine runs capped at 60 W / 900 MHz warm (Basalt v0.7.3 runs 70 W stock, +16.7% TDP; dashed tick marks 165.1 prose) · 535.9 C2 srv · 15 s boot.</text>
+<svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="880" height="376" viewBox="0 0 880 376">
+  <title>Single-User Decode on RTX PRO 4000 Blackwell SFF</title>
+  <desc>Measured single-user decode tok/s on 432 GB/s RTX PRO 4000 Blackwell SFF cards, higher is better. Basalt v0.7.3 (1&#215; 70W) 310.1; This Engine &#183; Code (1&#215; 60W) 233.8; Basalt Sweep Avg (2&#215; 70W) 185.0; This Engine &#183; Prose (1&#215; 60W) 129.5; Stock Infernix &#183; Prose (1&#215; 60W) 127.0; Strata (2&#215; 70W) 84.0; llama.cpp GGUF (2&#215; 70W) 71.0.</desc>
+  <rect x="0.5" y="0.5" width="879" height="375" rx="12" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+  <path d="M247.5 90V330M379.5 90V330M510.5 90V330M642.5 90V330" fill="none" stroke="#21262d" stroke-width="1"/>
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+    <text x="28" y="36" font-size="15.5" font-weight="600" fill="#f0f6fc">Single-User Decode on RTX PRO 4000 Blackwell SFF</text>
+    <text x="28" y="56" font-size="12" fill="#8b949e">Measured tok/s on 432 GB/s SFF cards only (higher is better)</text>
+    <g font-size="12" fill="#8b949e">
+      <rect x="570" y="25" width="10" height="10" rx="2" fill="#10b981"/>
+      <text x="586" y="34">This Engine (60W cap)</text>
+      <rect x="737" y="25" width="10" height="10" rx="2" fill="#484f58"/>
+      <text x="753" y="34">Other SFF Stacks</text>
+    </g>
+    <g font-size="12.5" text-anchor="end">
+      <text x="232" y="112.5" fill="#8b949e">Basalt v0.7.3 (1&#215; 70W)</text>
+      <text x="232" y="146.5" fill="#f0f6fc" font-weight="500">This Engine &#183; Code (1&#215; 60W)</text>
+      <text x="232" y="180.5" fill="#8b949e">Basalt Sweep Avg (2&#215; 70W)</text>
+      <text x="232" y="214.5" fill="#f0f6fc" font-weight="500">This Engine &#183; Prose (1&#215; 60W)</text>
+      <text x="232" y="248.5" fill="#8b949e">Stock Infernix &#183; Prose (1&#215; 60W)</text>
+      <text x="232" y="282.5" fill="#8b949e">Strata (2&#215; 70W)</text>
+      <text x="232" y="316.5" fill="#8b949e">llama.cpp GGUF (2&#215; 70W)</text>
+    </g>
+    <rect x="248" y="98" width="407.6" height="20" rx="4" fill="#484f58"/>
+    <rect x="248" y="132" width="307.3" height="20" rx="4" fill="#10b981"/>
+    <rect x="248" y="166" width="243.1" height="20" rx="4" fill="#484f58"/>
+    <rect x="248" y="200" width="170.2" height="20" rx="4" fill="#10b981"/>
+    <rect x="248" y="234" width="166.9" height="20" rx="4" fill="#484f58"/>
+    <rect x="248" y="268" width="110.4" height="20" rx="4" fill="#484f58"/>
+    <rect x="248" y="302" width="93.3" height="20" rx="4" fill="#484f58"/>
+    <g font-size="12.5">
+      <text x="665.6" y="112.5" fill="#c9d1d9">310.1 tok/s</text>
+      <text x="565.3" y="146.5" fill="#f0f6fc"><tspan font-weight="600" fill="#f0f6fc">233.8 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#3fb950">60W cap</tspan></text>
+      <text x="501.1" y="180.5" fill="#c9d1d9">185.0 tok/s</text>
+      <text x="428.2" y="214.5" fill="#f0f6fc"><tspan font-weight="600" fill="#f0f6fc">129.5 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#3fb950">60W cap</tspan></text>
+      <text x="424.9" y="248.5" fill="#c9d1d9">127.0 tok/s</text>
+      <text x="368.4" y="282.5" fill="#c9d1d9">84.0 tok/s</text>
+      <text x="351.3" y="316.5" fill="#c9d1d9">71.0 tok/s</text>
+    </g>
+    <g font-size="11" fill="#6e7681" text-anchor="middle">
+      <text x="247.5" y="348">0</text>
+      <text x="379.5" y="348">100</text>
+      <text x="510.5" y="348">200</text>
+      <text x="642.5" y="348">300</text>
+    </g>
   </g>
 </svg>
